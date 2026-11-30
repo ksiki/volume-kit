@@ -535,7 +535,7 @@ class SettingsPage(QWidget):
         self._oi_tf_combo.setCurrentText(str(cfg.get("OI_DEFAULT_TIMEFRAME", "1h")))
         self._oi_z_window.setValue(int(cfg.get("OI_Z_WINDOW", 60)))
         self._oi_visible.setValue(int(cfg.get("OI_VISIBLE_BARS", 200)))
-        self._oi_refresh.setValue(int(cfg.get("OI_REFRESH_SEC", 20)))
+        self._oi_refresh.setValue(int(cfg.get("OI_REFRESH_SEC", 60)))
         self._oi_use_bybit.setChecked(bool(cfg.get("OI_USE_BYBIT", True)))
         self._oi_use_okx.setChecked(bool(cfg.get("OI_USE_OKX", True)))
         self._oi_threshold_oi.setValue(float(cfg.get("OI_THRESHOLD_OI", 2.0)))

@@ -29,6 +29,7 @@ from app.ui.log_bridge import QtLogBridge, install_qt_logging
 from app.ui.logs_panel import LogsPanel
 from app.ui.proxy_dialog import ProxyDialog
 from app.ui.proxy_web import apply_qt_proxy_from_manager
+from app.ui.session_clock import SessionClockStrip
 from app.ui.widgets import (
     ExchangeDot,
     LogoMark,
@@ -251,6 +252,9 @@ class MainWindow(QMainWindow):
         spot_lay.addWidget(spot_tag, 0, Qt.AlignmentFlag.AlignVCenter)
         spot_lay.addWidget(self._spot_price_val_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
 
+        # Компактные часы: торговые сессии, UTC и локальное время ПК
+        self._clock_strip = SessionClockStrip()
+
         self._logs_btn = QPushButton("Логи (0)")
         self._logs_btn.setObjectName("SecondaryBtn")
         self._logs_btn.setFixedHeight(32)
@@ -263,6 +267,7 @@ class MainWindow(QMainWindow):
         lay.addSpacing(4)
         lay.addWidget(self._symbol_pill, 0, Qt.AlignmentFlag.AlignVCenter)
         lay.addWidget(self._spot_price_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addWidget(self._clock_strip, 0, Qt.AlignmentFlag.AlignVCenter)
         lay.addStretch(1)
         lay.addWidget(self._proxy_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         lay.addWidget(self._logs_btn, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -485,6 +490,10 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
+        if hasattr(self, "_page_title_lbl"):
+            # На узких окнах заголовок дублирует активный пункт сайдбара —
+            # скрываем его, чтобы часы и правые элементы не переполняли топбар.
+            self._page_title_lbl.setVisible(self.width() >= 1280)
         if hasattr(self, "_toast"):
             self._toast.reposition()
 

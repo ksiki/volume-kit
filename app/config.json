@@ -82,7 +82,7 @@
   "OI_USE_BYBIT": true,
   "OI_USE_OKX": true,
   "OI_VISIBLE_BARS": 200,
-  "OI_REFRESH_SEC": 20,
+  "OI_REFRESH_SEC": 60,
   "OI_ONLY_ABSORPTION": false,
   "OI_HIDE_WEAK_NO_SPOT": true,
   "OI_SHOW_Z_SUBPLOT": true,

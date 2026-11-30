@@ -871,7 +871,7 @@ class OIRegimeChart(QWidget):
         low: float,
         high: float,
     ) -> None:
-        """Измерительная линейка (Shift + ЛКМ drag)."""
+        """Измерительная линейка (СКМ + перетаскивание, резерв — Shift + ЛКМ)."""
         if self._measure_start is None or self._measure_end is None:
             return
         start = self._measure_start
@@ -899,9 +899,15 @@ class OIRegimeChart(QWidget):
         ) * (high - low)
         delta = price_end - price_start
         pct = delta / price_start * 100.0 if price_start else 0.0
+        # ATR(14) уже посчитан движком для текущего таймфрейма — только читаем
+        # закэшированное значение бандла, без пересчёта при движении мыши.
+        atr = self._bundle.current_atr14 if self._bundle is not None else None
+        atr_suffix = ""
+        if atr is not None and math.isfinite(atr) and atr > 0:
+            atr_suffix = f" · {abs(delta) / atr:.2f} ATR"
         text = (
             f"{pct:+.2f}% · {_fmt_num(delta, 2)} · "
-            f"{bars} бар · {_fmt_duration(bars * step_ms)}"
+            f"{bars} бар · {_fmt_duration(bars * step_ms)}{atr_suffix}"
         )
         painter.setFont(QFont(FONT_FAMILY_MONO, 8, QFont.Weight.Bold))
         metrics = QFontMetrics(painter.font())
@@ -1482,10 +1488,17 @@ class OIRegimeChart(QWidget):
         event.accept()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt API
-        if event.button() == Qt.MouseButton.LeftButton and self._bars:
+        if self._bars:
             price_rect, _ = self._rects()
             if price_rect.contains(event.position()):
-                if bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+                # Основной запуск линейки — зажатие СКМ; Shift + ЛКМ оставлен
+                # как резервный вариант и не мешает панорамированию.
+                shift_left = (
+                    event.button() == Qt.MouseButton.LeftButton
+                    and bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+                )
+                if event.button() == Qt.MouseButton.MiddleButton or shift_left:
+                    self._panning = False
                     self._measuring = True
                     self._measure_start = event.position()
                     self._measure_end = event.position()
@@ -1494,30 +1507,37 @@ class OIRegimeChart(QWidget):
                     self.update()
                     event.accept()
                     return
-                self._measure_start = None
-                self._measure_end = None
-                self._selected_index = None
-                self._selected_ts = None
-                self._panning = True
-                self._pan_start_x = event.position().x()
-                self._pan_anchor = self._anchor_from_end
-                self.setCursor(Qt.CursorShape.ClosedHandCursor)
-                self._tooltip.hide()
-                event.accept()
-                return
+                if event.button() == Qt.MouseButton.LeftButton:
+                    self._measure_start = None
+                    self._measure_end = None
+                    self._selected_index = None
+                    self._selected_ts = None
+                    self._panning = True
+                    self._pan_start_x = event.position().x()
+                    self._pan_anchor = self._anchor_from_end
+                    self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                    self._tooltip.hide()
+                    event.accept()
+                    return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt API
         if self._measuring:
-            price_rect, _ = self._rects()
-            pos = event.position()
-            self._measure_end = QPointF(
-                min(max(pos.x(), price_rect.left()), price_rect.right()),
-                min(max(pos.y(), price_rect.top()), price_rect.bottom()),
-            )
-            self.update()
-            event.accept()
-            return
+            if event.buttons() & (
+                Qt.MouseButton.MiddleButton | Qt.MouseButton.LeftButton
+            ):
+                price_rect, _ = self._rects()
+                pos = event.position()
+                self._measure_end = QPointF(
+                    min(max(pos.x(), price_rect.left()), price_rect.right()),
+                    min(max(pos.y(), price_rect.top()), price_rect.bottom()),
+                )
+                self.update()
+                event.accept()
+                return
+            # Кнопка уже отпущена (например, релиз пришёл вне виджета).
+            self._measuring = False
+            self.setCursor(Qt.CursorShape.ArrowCursor)
         if self._panning:
             price_rect, _ = self._rects()
             slot = self._slot_width(price_rect)
@@ -1559,7 +1579,10 @@ class OIRegimeChart(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt API
-        if self._measuring and event.button() == Qt.MouseButton.LeftButton:
+        if self._measuring and event.button() in (
+            Qt.MouseButton.MiddleButton,
+            Qt.MouseButton.LeftButton,
+        ):
             self._measuring = False
             self.setCursor(Qt.CursorShape.ArrowCursor)
             self.update()

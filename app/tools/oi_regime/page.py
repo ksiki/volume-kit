@@ -162,7 +162,7 @@ class OIRegimePage(QWidget):
     def __init__(
         self,
         params: RegimeParams,
-        refresh_sec: int = 20,
+        refresh_sec: int = 60,
         parent: QWidget | None = None,
         config: ConfigService | None = None,
     ) -> None:

@@ -68,7 +68,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "OI_USE_BYBIT": True,
     "OI_USE_OKX": True,
     "OI_VISIBLE_BARS": 200,
-    "OI_REFRESH_SEC": 20,
+    "OI_REFRESH_SEC": 60,
     # OI & Delta Regime: состояние тулбара (единый источник правды для страницы настроек)
     "OI_ONLY_ABSORPTION": False,
     "OI_HIDE_WEAK_NO_SPOT": False,

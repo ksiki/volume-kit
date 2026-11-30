@@ -208,6 +208,62 @@ QLabel#SpotPriceValue[direction="down"] {{
     color: {PALETTE["err"]};
 }}
 
+/* Часы торговых сессий в топбаре */
+QWidget#ClockStrip {{
+    background-color: transparent;
+}}
+QFrame#SessionChip {{
+    background-color: {PALETTE["surface_alt"]};
+    border: 1px solid {PALETTE["border"]};
+    border-radius: 6px;
+}}
+QFrame#SessionChip[active="true"] {{
+    background-color: #ECFDF5;
+    border-color: #A7F3D0;
+}}
+QFrame#SessionDot {{
+    border: none;
+    border-radius: 3px;
+    background-color: #94A3B8;
+}}
+QFrame#SessionDot[active="true"] {{
+    background-color: {PALETTE["ok"]};
+}}
+QLabel#SessionName {{
+    background-color: transparent;
+    color: {PALETTE["text_muted"]};
+    font-size: 8px;
+    font-weight: 800;
+    letter-spacing: 0.6px;
+}}
+QLabel#SessionName[active="true"] {{
+    color: #047857;
+}}
+QLabel#SessionCountdown {{
+    background-color: transparent;
+    font-family: "{FONT_FAMILY_MONO}", "Consolas", monospace;
+    font-size: 11px;
+    font-weight: 700;
+    color: {PALETTE["text_muted"]};
+}}
+QLabel#SessionCountdown[active="true"] {{
+    color: #047857;
+}}
+QLabel#ClockTag {{
+    background-color: transparent;
+    color: {PALETTE["text_muted"]};
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.5px;
+}}
+QLabel#ClockValue {{
+    background-color: transparent;
+    font-family: "{FONT_FAMILY_MONO}", "Consolas", monospace;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: {PALETTE["text_secondary"]};
+}}
+
 QLabel#RefPriceChip {{
     background-color: {PALETTE["surface_alt"]};
     border: 1px solid {PALETTE["border"]};
