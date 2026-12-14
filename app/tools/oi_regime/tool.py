@@ -74,7 +74,12 @@ class OIRegimeTool(BaseTool):
         self._refresh_pending = False
         self._settings_snapshot: AppSettings = context.config.current
         self._seen_events: set[str] = set()
+        self._reload_scheduled = False
         context.commands.register("oi_regime.reload_config", self.reload_config)
+        self._event_unsubscribers = [
+            context.events.subscribe_config(self._on_config_event),
+            context.events.subscribe_symbol(self._on_symbol_event),
+        ]
 
     @property
     def page(self) -> OIRegimePage:
@@ -450,8 +455,37 @@ class OIRegimeTool(BaseTool):
 
     # ==================== НАСТРОЙКИ ====================
 
+    def _on_config_event(self, _settings: AppSettings) -> None:
+        """Реакция на сохранение config.json через единую шину."""
+        self._schedule_reload()
+
+    def _on_symbol_event(self, _symbol: str) -> None:
+        """Реакция на смену тикера: debounce с config_changed в одном тике."""
+        self._schedule_reload()
+
+    def _schedule_reload(self) -> None:
+        if self._reload_scheduled:
+            return
+        self._reload_scheduled = True
+        QTimer.singleShot(0, self._apply_scheduled_reload)
+
+    def _apply_scheduled_reload(self) -> None:
+        self._reload_scheduled = False
+        self.reload_config()
+
+    def _loaded_state_matches(self, settings: AppSettings) -> bool:
+        """True, если текущий bundle уже соответствует snapshot и настройкам."""
+        if self._bundle is None or self._settings_snapshot != settings:
+            return False
+        return (
+            self._bundle.symbol == settings.symbol.strip().upper()
+            and self._bundle.timeframe == settings.oi_default_timeframe
+        )
+
     def reload_config(self) -> None:
         settings = self.context.config.current
+        if self._loaded_state_matches(settings):
+            return
         previous = self._settings_snapshot
         self._settings_snapshot = settings
         if not self.is_widget_created:
@@ -505,6 +539,12 @@ class OIRegimeTool(BaseTool):
     # ==================== ЗАВЕРШЕНИЕ ====================
 
     def shutdown(self) -> None:
+        for unsubscribe in self._event_unsubscribers:
+            try:
+                unsubscribe()
+            except Exception:
+                pass
+        self._event_unsubscribers.clear()
         if self._live_timer is not None:
             self._live_timer.stop()
         worker = self._worker

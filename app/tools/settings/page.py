@@ -153,6 +153,9 @@ class SettingsPage(QWidget):
         # Строка 4: OI & Delta Regime
         main_lay.addWidget(self._build_oi_regime_card())
 
+        # Строка 5: CVD & OI Flow
+        main_lay.addWidget(self._build_cvd_oi_flow_card())
+
         main_lay.addStretch(1)
         scroll.setWidget(content)
         root.addWidget(scroll, 1)
@@ -496,6 +499,104 @@ class SettingsPage(QWidget):
         lay.addLayout(grid)
         return card
 
+    def _build_cvd_oi_flow_card(self) -> QFrame:
+        card, lay = _make_section_card(
+            "CVD & OI Flow",
+            "Price + OI (Binance + Bybit + OKX) + Spot/Futures CVD в USDT + Funding. "
+            "История Binance OI ограничена 30 днями. Bybit/OKX OI включаются "
+            "переключателями OI_USE_BYBIT / OI_USE_OKX выше.",
+        )
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(24)
+        grid.setVerticalSpacing(10)
+
+        instrument_form = QFormLayout()
+        instrument_form.setSpacing(9)
+        instrument_form.setLabelAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+
+        self._cvd_tf_combo = QComboBox()
+        prepare_combo_box(self._cvd_tf_combo)
+        self._cvd_tf_combo.addItems(["5m", "15m", "1h", "4h"])
+
+        self._cvd_visible = QSpinBox()
+        self._cvd_visible.setRange(60, 400)
+
+        self._cvd_refresh = QSpinBox()
+        self._cvd_refresh.setRange(0, 120)
+        self._cvd_refresh.setSuffix(" сек")
+        self._cvd_refresh.setSpecialValueText("выкл")
+
+        self._cvd_live_cb = QCheckBox("Live при открытии (CVD_LIVE_ENABLED)")
+
+        instrument_form.addRow(
+            "ТФ по умолчанию (CVD_DEFAULT_TIMEFRAME):", self._cvd_tf_combo
+        )
+        instrument_form.addRow("Видимых баров (CVD_VISIBLE_BARS):", self._cvd_visible)
+        instrument_form.addRow(
+            "Автообновление (CVD_REFRESH_SEC):", self._cvd_refresh
+        )
+        instrument_form.addRow("", self._cvd_live_cb)
+
+        display_form = QFormLayout()
+        display_form.setSpacing(9)
+        display_form.setLabelAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+
+        self._cvd_mode_combo = QComboBox()
+        prepare_combo_box(self._cvd_mode_combo)
+        self._cvd_mode_combo.addItem("Загруженное окно", "window")
+        self._cvd_mode_combo.addItem("Сброс 00:00 UTC", "utc")
+
+        self._cvd_price_combo = QComboBox()
+        prepare_combo_box(self._cvd_price_combo)
+        self._cvd_price_combo.addItem("Свечи", "candles")
+        self._cvd_price_combo.addItem("Линия", "line")
+
+        self._cvd_oi_combo = QComboBox()
+        prepare_combo_box(self._cvd_oi_combo)
+        self._cvd_oi_combo.addItem("Линия", "line")
+        self._cvd_oi_combo.addItem("ΔOI гистограмма", "delta")
+
+        self._cvd_oi_exchanges_cb = QCheckBox(
+            "Показывать OI по биржам (CVD_OI_SHOW_EXCHANGES)"
+        )
+
+        display_form.addRow("Режим CVD (CVD_CVD_MODE):", self._cvd_mode_combo)
+        display_form.addRow("Цена (CVD_PRICE_MODE):", self._cvd_price_combo)
+        display_form.addRow("OI (CVD_OI_MODE):", self._cvd_oi_combo)
+        display_form.addRow("", self._cvd_oi_exchanges_cb)
+
+        panels_form = QFormLayout()
+        panels_form.setSpacing(9)
+        panels_form.setLabelAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+
+        self._cvd_show_price_cb = QCheckBox("Price (CVD_SHOW_PRICE)")
+        self._cvd_show_oi_cb = QCheckBox("OI (CVD_SHOW_OI)")
+        self._cvd_show_spot_cb = QCheckBox("Spot CVD (CVD_SHOW_SPOT_CVD)")
+        self._cvd_show_fut_cb = QCheckBox("Futures CVD (CVD_SHOW_FUT_CVD)")
+        self._cvd_show_funding_cb = QCheckBox("Funding (CVD_SHOW_FUNDING)")
+
+        panels_form.addRow("Видимые панели:", self._cvd_show_price_cb)
+        panels_form.addRow("", self._cvd_show_oi_cb)
+        panels_form.addRow("", self._cvd_show_spot_cb)
+        panels_form.addRow("", self._cvd_show_fut_cb)
+        panels_form.addRow("", self._cvd_show_funding_cb)
+
+        grid.addLayout(instrument_form, 0, 0)
+        grid.addLayout(display_form, 0, 1)
+        grid.addLayout(panels_form, 0, 2)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(2, 1)
+        lay.addLayout(grid)
+        return card
+
     # ==================== ЗАГРУЗКА / СБОР ДАННЫХ ====================
 
     def load_from_disk(self) -> None:
@@ -505,6 +606,12 @@ class SettingsPage(QWidget):
             QMessageBox.critical(self, "Ошибка чтения config.json", str(exc))
             return
         self._populate_fields(cfg)
+
+    @staticmethod
+    def _set_combo_data(combo: QComboBox, value: str) -> None:
+        """Выбирает пункт combo по data-значению с безопасным fallback."""
+        index = combo.findData(value)
+        combo.setCurrentIndex(index if index >= 0 else 0)
 
     def _populate_fields(self, cfg: dict[str, Any]) -> None:
         self._symbol_edit.setText(str(cfg.get("SYMBOL", "BTCUSDT")))
@@ -552,6 +659,34 @@ class SettingsPage(QWidget):
         self._oi_spot_dead_extreme.setValue(
             float(cfg.get("OI_SPOT_DEAD_EXTREME_OI_Z", 2.5))
         )
+
+        self._cvd_tf_combo.setCurrentText(
+            str(cfg.get("CVD_DEFAULT_TIMEFRAME", "1h"))
+        )
+        self._cvd_visible.setValue(int(cfg.get("CVD_VISIBLE_BARS", 200)))
+        self._cvd_refresh.setValue(int(cfg.get("CVD_REFRESH_SEC", 60)))
+        self._set_combo_data(
+            self._cvd_mode_combo, str(cfg.get("CVD_CVD_MODE", "window"))
+        )
+        self._set_combo_data(
+            self._cvd_price_combo, str(cfg.get("CVD_PRICE_MODE", "candles"))
+        )
+        self._set_combo_data(
+            self._cvd_oi_combo, str(cfg.get("CVD_OI_MODE", "line"))
+        )
+        self._cvd_oi_exchanges_cb.setChecked(
+            bool(cfg.get("CVD_OI_SHOW_EXCHANGES", False))
+        )
+        self._cvd_show_price_cb.setChecked(bool(cfg.get("CVD_SHOW_PRICE", True)))
+        self._cvd_show_oi_cb.setChecked(bool(cfg.get("CVD_SHOW_OI", True)))
+        self._cvd_show_spot_cb.setChecked(
+            bool(cfg.get("CVD_SHOW_SPOT_CVD", True))
+        )
+        self._cvd_show_fut_cb.setChecked(bool(cfg.get("CVD_SHOW_FUT_CVD", True)))
+        self._cvd_show_funding_cb.setChecked(
+            bool(cfg.get("CVD_SHOW_FUNDING", True))
+        )
+        self._cvd_live_cb.setChecked(bool(cfg.get("CVD_LIVE_ENABLED", True)))
 
         # Таблица ТФ -> ATR / Half-Life
         atr_map: dict[str, Any] = cfg.get("ATR_LOOKBACK_DAYS", {})
@@ -663,6 +798,19 @@ class SettingsPage(QWidget):
             "OI_USE_OKX": self._oi_use_okx.isChecked(),
             "OI_VISIBLE_BARS": self._oi_visible.value(),
             "OI_REFRESH_SEC": self._oi_refresh.value(),
+            "CVD_DEFAULT_TIMEFRAME": self._cvd_tf_combo.currentText(),
+            "CVD_VISIBLE_BARS": self._cvd_visible.value(),
+            "CVD_REFRESH_SEC": self._cvd_refresh.value(),
+            "CVD_CVD_MODE": str(self._cvd_mode_combo.currentData() or "window"),
+            "CVD_PRICE_MODE": str(self._cvd_price_combo.currentData() or "candles"),
+            "CVD_OI_MODE": str(self._cvd_oi_combo.currentData() or "line"),
+            "CVD_OI_SHOW_EXCHANGES": self._cvd_oi_exchanges_cb.isChecked(),
+            "CVD_SHOW_PRICE": self._cvd_show_price_cb.isChecked(),
+            "CVD_SHOW_OI": self._cvd_show_oi_cb.isChecked(),
+            "CVD_SHOW_SPOT_CVD": self._cvd_show_spot_cb.isChecked(),
+            "CVD_SHOW_FUT_CVD": self._cvd_show_fut_cb.isChecked(),
+            "CVD_SHOW_FUNDING": self._cvd_show_funding_cb.isChecked(),
+            "CVD_LIVE_ENABLED": self._cvd_live_cb.isChecked(),
         })
         return cfg
 

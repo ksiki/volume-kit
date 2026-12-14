@@ -24,7 +24,8 @@ from PySide6.QtWidgets import (
 from app.core.config import ConfigService, get_config_service
 from app.core.paths import logo_path
 from app.core.proxy import get_proxy_manager
-from app.core.tools import BaseTool, CommandBus, ToolContext, ToolRegistry
+from app.core.tools import AppEvents, BaseTool, CommandBus, ToolContext, ToolRegistry
+from app.services.market_data import shutdown_market_data_service
 from app.ui.log_bridge import QtLogBridge, install_qt_logging
 from app.ui.logs_panel import LogsPanel
 from app.ui.proxy_dialog import ProxyDialog
@@ -74,6 +75,7 @@ class MainWindow(QMainWindow):
 
         self._tools: dict[str, BaseTool] = {}
         self._commands = CommandBus()
+        self._events = AppEvents()
         self._nav_buttons: dict[str, QPushButton] = {}
         self._page_indices: dict[str, int] = {}
         self._shown_tools: set[str] = set()
@@ -276,7 +278,12 @@ class MainWindow(QMainWindow):
 
     def _create_tools(self) -> None:
         """Создаёт экземпляры всех инструментов: команды регистрируются сразу, виджеты — лениво."""
-        context = ToolContext(config=self._config, host=self, commands=self._commands)
+        context = ToolContext(
+            config=self._config,
+            host=self,
+            commands=self._commands,
+            events=self._events,
+        )
         for tool_cls in self._tool_classes:
             self._tools[tool_cls.tool_id] = tool_cls(context)
 
@@ -431,6 +438,7 @@ class MainWindow(QMainWindow):
             self._last_spot_price = None
             self._spot_price_val_lbl.setText("—")
             self._reset_spot_price_flash()
+            self._events.emit_symbol_changed(clean)
 
     def show_reference_price(self, value: Any) -> None:
         """Показывает референсную цену, если live-цена ещё не приходила."""
@@ -526,4 +534,5 @@ class MainWindow(QMainWindow):
                 self._price_poller.wait(500)
         for tool in self._tools.values():
             tool.shutdown()
+        shutdown_market_data_service()
         super().closeEvent(event)

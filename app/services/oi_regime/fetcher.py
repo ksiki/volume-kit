@@ -1,62 +1,61 @@
-"""REST-клиенты Binance/Bybit и выравнивание OI по свечам (без Qt)."""
+"""REST-оркестратор OI & Delta Regime: загрузки через общий MarketDataService.
+
+Публичный API модуля (``OIRegimeFetcher``, ``RawRegimeData``, ``align_raw``,
+``base_asset`` и т.д.) сохранён без изменений для обратной совместимости.
+"""
 
 from __future__ import annotations
 
 import logging
-import threading
-import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable
 
 import numpy as np
 import pandas as pd
-import requests
 
-from app.core.http_client import ProxyNotConfiguredError, create_http_session
-from app.core.proxy import sanitize_error
-from app.services.oi_regime.models import RegimeParams
+from app.services.market_data.api_models import OIHistoryResult, PremiumIndex
+from app.services.market_data.api_service import (
+    MarketDataService,
+    get_market_data_service,
+)
+from app.services.market_data.api_utils import (
+    BINANCE_FAPI,
+    BINANCE_OI_LIMIT,
+    BINANCE_OI_MAX_AGE_MS,
+    BINANCE_SPOT,
+    BYBIT_API,
+    BYBIT_MAX_PAGES,
+    BYBIT_OI_LIMIT,
+    EXCHANGE_LABELS,
+    EXCHANGE_ORDER,
+    OKX_API,
+    OKX_MAX_PAGES,
+    OKX_OI_HISTORY_URL,
+    OKX_OI_LIMIT,
+    OKX_OPEN_INTEREST_URL,
+    SECONDARY_EXCHANGES,
+    SECONDARY_RECOVERY_COOLDOWN_MS,
+    TIMEFRAMES,
+    add_warning as _add_warning,
+    align_asof as _align_asof,
+    base_asset,
+    finite as _finite,
+    merge_klines as _merge_klines,
+    merge_series as _merge_series,
+    normalize_snapshots as _normalize_snapshots,
+    now_ms as _now_ms,
+    spot_symbol_candidates,
+    timeframe_config,
+    to_okx_swap_inst_id,
+)
 
 log = logging.getLogger(__name__)
-
-BINANCE_FAPI = "https://fapi.binance.com"
-BINANCE_SPOT = "https://api.binance.com"
-BYBIT_API = "https://api.bybit.com"
-OKX_API = "https://www.okx.com"
-
-OKX_OI_HISTORY_URL = f"{OKX_API}/api/v5/rubik/stat/contracts/open-interest-history"
-OKX_OPEN_INTEREST_URL = f"{OKX_API}/api/v5/public/open-interest"
-
-TIMEFRAMES: dict[str, dict[str, object]] = {
-    "5m": {"step_ms": 300_000, "bybit": "5min", "okx": "5m"},
-    "15m": {"step_ms": 900_000, "bybit": "15min", "okx": "15m"},
-    "1h": {"step_ms": 3_600_000, "bybit": "1h", "okx": "1H"},
-    "4h": {"step_ms": 14_400_000, "bybit": "4h", "okx": "4H"},
-}
-
-BINANCE_OI_LIMIT = 500
-BYBIT_OI_LIMIT = 200
-BYBIT_MAX_PAGES = 30
-OKX_OI_LIMIT = 100
-OKX_MAX_PAGES = 15
-BINANCE_OI_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
-SECONDARY_RECOVERY_COOLDOWN_MS = 5 * 60 * 1000
-
-# Фиксированный порядок бирж для подписей, статусов и агрегации.
-EXCHANGE_ORDER: tuple[str, ...] = ("binance", "bybit", "okx")
-SECONDARY_EXCHANGES: tuple[str, ...] = ("bybit", "okx")
-EXCHANGE_LABELS: dict[str, str] = {
-    "binance": "Binance",
-    "bybit": "Bybit",
-    "okx": "OKX",
-}
 
 _STAGE_CB = Callable[[str], None] | None
 _CANCEL_CB = Callable[[], bool] | None
 
-_QUOTE_ASSETS = ("USDT", "USDC", "FDUSD", "TUSD", "BUSD", "BTC", "ETH", "EUR", "USD")
-
-_SPOT_NUMERIC_PREFIXES = ("1000000", "1000")
+_BYBIT_TO_TF = {str(cfg["bybit"]): tf for tf, cfg in TIMEFRAMES.items()}
+_OKX_TO_TF = {str(cfg["okx"]): tf for tf, cfg in TIMEFRAMES.items()}
 
 
 class RegimeFetchError(RuntimeError):
@@ -65,72 +64,6 @@ class RegimeFetchError(RuntimeError):
 
 class RegimeFetchCancelled(RegimeFetchError):
     """Загрузка прервана по запросу вызывающей стороны."""
-
-
-def base_asset(symbol: str) -> str:
-    """Возвращает базовый актив тикера (BTC для BTCUSDT)."""
-    clean = str(symbol).strip().upper()
-    for quote in _QUOTE_ASSETS:
-        if clean.endswith(quote) and len(clean) > len(quote):
-            return clean[: -len(quote)]
-    return clean
-
-
-def spot_symbol_candidates(symbol: str) -> list[str]:
-    """Варианты спотового тикера: сам тикер и версия без числового префикса 1000/1000000."""
-    clean = str(symbol).strip().upper()
-    candidates = [clean]
-    for prefix in _SPOT_NUMERIC_PREFIXES:
-        if clean.startswith(prefix) and len(clean) > len(prefix):
-            stripped = clean[len(prefix) :]
-            if stripped and stripped not in candidates:
-                candidates.append(stripped)
-            break
-    return candidates
-
-
-def to_okx_swap_inst_id(symbol: str) -> str | None:
-    """Конвертация тикера Binance в OKX swap instId (BTCUSDT → BTC-USDT-SWAP).
-
-    Поддерживаются только USDT-маржинальные пары; для остальных возвращается ``None``,
-    чтобы OKX-источник корректно отключился без падения мастер-загрузки Binance.
-    """
-    clean = str(symbol).strip().upper()
-    if not clean:
-        return None
-    if clean.endswith("USDT") and len(clean) > len("USDT"):
-        return f"{clean[:-4]}-USDT-SWAP"
-    return None
-
-
-def timeframe_config(timeframe: str) -> dict[str, object]:
-    """Возвращает конфигурацию ТФ; при неизвестном значении — fallback 1h."""
-    clean = str(timeframe).strip().lower()
-    if clean in TIMEFRAMES:
-        return TIMEFRAMES[clean]
-    log.warning(
-        "Неизвестный таймфрейм OI Regime %r — используется 1h",
-        timeframe,
-        extra={"tool": "OI Regime"},
-    )
-    return TIMEFRAMES["1h"]
-
-
-
-def _now_ms() -> int:
-    return int(time.time() * 1000)
-
-
-def _finite(value: object) -> bool:
-    try:
-        return bool(np.isfinite(float(value)))  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return False
-
-
-def _add_warning(warnings: list[str], message: str) -> None:
-    if message not in warnings:
-        warnings.append(message)
 
 
 @dataclass
@@ -157,6 +90,9 @@ class RawRegimeData:
     funding_series: pd.Series | None = None
     live_basis_pct: float | None = None
     live_funding_rate: float | None = None
+    next_funding_time_ms: int | None = None
+    mark_price: float | None = None
+    index_price: float | None = None
 
 
 @dataclass
@@ -171,295 +107,100 @@ class AlignedRegimeData:
     warnings: list[str] = field(default_factory=list)
 
 
-def _normalize_snapshots(series: pd.Series | None, step_ms: int) -> pd.Series:
-    """Округляет timestamp снимков к ближайшей границе шага и убирает дубли."""
-    if series is None or len(series) == 0:
-        return pd.Series(dtype=np.float64)
-    clean = pd.Series(
-        pd.to_numeric(series.to_numpy(dtype=np.float64), errors="coerce"),
-        index=pd.to_numeric(series.index, errors="coerce"),
-    )
-    clean = clean[np.isfinite(clean.index.to_numpy(dtype=np.float64))]
-    clean = clean[np.isfinite(clean.to_numpy(dtype=np.float64))]
-    if clean.empty:
-        return pd.Series(dtype=np.float64)
-
-    half = step_ms // 2
-    rounded = ((clean.index.to_numpy(dtype=np.int64) + half) // step_ms) * step_ms
-    grouped = pd.DataFrame({"ts": rounded, "value": clean.to_numpy(dtype=np.float64)})
-    grouped = grouped.groupby("ts", sort=True, as_index=False)["value"].last()
-    return pd.Series(
-        grouped["value"].to_numpy(dtype=np.float64), index=grouped["ts"].to_numpy()
-    )
-
-
-def _merge_klines(
-    base: pd.DataFrame | None, patch: pd.DataFrame | None, max_rows: int
-) -> pd.DataFrame:
-    if base is None or base.empty:
-        result = patch.copy() if patch is not None else pd.DataFrame()
-    elif patch is None or patch.empty:
-        result = base.copy()
-    else:
-        result = pd.concat([base, patch])
-    if result.empty:
-        return result
-    result = result[~result.index.duplicated(keep="last")].sort_index()
-    return result.tail(max_rows)
-
-
-def _merge_series(base: pd.Series | None, patch: pd.Series | None, max_points: int) -> pd.Series:
-    if base is None or base.empty:
-        result = patch.copy() if patch is not None else pd.Series(dtype=np.float64)
-    elif patch is None or patch.empty:
-        result = base.copy()
-    else:
-        result = pd.concat([base, patch])
-    if result.empty:
-        return result
-    result = result[~result.index.duplicated(keep="last")].sort_index()
-    return result.tail(max_points)
-
-
 class OIRegimeFetcher:
     """Все загрузки OI/свечей/деривативного контекста для инструмента.
 
-    Сессии requests создаются отдельно для каждого потока (thread-local), так как
-    один экземпляр ``requests.Session`` небезопасен при конкурентных вызовах.
+    Реальные HTTP-запросы выполняет общий :class:`MarketDataService`; этот класс
+    сохраняет прежний публичный интерфейс и семантику ``fetch_full``/``fetch_live``.
     """
 
     def __init__(
         self,
         timeout: tuple[float, float] = (3.05, 8.0),
         cancel_check: _CANCEL_CB = None,
+        service: MarketDataService | None = None,
     ) -> None:
         self._timeout = timeout
         self._cancel_check = cancel_check
-        self._local = threading.local()
-        self._sessions: list[requests.Session] = []
-        self._sessions_lock = threading.Lock()
-        self._session = self._session_for_thread()
+        self._service = service or get_market_data_service()
+        self._owns_service = False
 
-    # -------------------- HTTP --------------------
+    # -------------------- СЛУЖЕБНОЕ --------------------
 
     def set_cancel_check(self, cancel_check: _CANCEL_CB) -> None:
         """Позволяет включить проверку отмены уже после создания загрузчика."""
         self._cancel_check = cancel_check
 
-    def _session_for_thread(self) -> requests.Session:
-        session = getattr(self._local, "session", None)
-        if session is None:
-            session = create_http_session()
-            session.headers.update({"User-Agent": "VolumeKit/1.0 (+oi-regime)"})
-            self._local.session = session
-            with self._sessions_lock:
-                self._sessions.append(session)
-        return session
-
-    def _check_cancel(self) -> None:
+    def _cancel_probe(self) -> bool:
+        """Callback для сервиса: при отмене сразу бросает RegimeFetchCancelled."""
         if self._cancel_check is not None and self._cancel_check():
             raise RegimeFetchCancelled("Загрузка OI Regime отменена")
+        return False
+
+    def _check_cancel(self) -> None:
+        self._cancel_probe()
 
     def close(self) -> None:
-        with self._sessions_lock:
-            sessions = list(self._sessions)
-            self._sessions.clear()
-        for session in sessions:
-            try:
-                session.close()
-            except Exception:
-                pass
-        self._local = threading.local()
-
-    # ==================== HTTP ====================
-
-    def _get_json(self, url: str, params: dict[str, object]) -> object:
-        last_error: Exception | None = None
-        session = self._session_for_thread()
-        for attempt in range(3):
-            self._check_cancel()
-            try:
-                response = session.get(url, params=params, timeout=self._timeout)
-                if response.status_code in (418, 429) or response.status_code >= 500:
-                    raise requests.HTTPError(
-                        f"HTTP {response.status_code} для {url}", response=response
-                    )
-                response.raise_for_status()
-                return response.json()
-            except ProxyNotConfiguredError:
-                raise
-            except (requests.RequestException, ValueError) as exc:
-                last_error = exc
-                if attempt < 2:
-                    delay = 0.35 * (2**attempt)
-                    response = getattr(exc, "response", None)
-                    if response is not None and getattr(response, "status_code", None) in (
-                        418,
-                        429,
-                    ):
-                        retry_after = response.headers.get("Retry-After")
-                        try:
-                            seconds = float(str(retry_after).strip())
-                        except (TypeError, ValueError):
-                            seconds = None
-                        if seconds is not None:
-                            delay = min(max(seconds, delay), 5.0)
-                    time.sleep(delay)
-                    self._check_cancel()
-        raise RegimeFetchError(f"Не удалось получить {url}: {sanitize_error(last_error)}")
-
+        """Закрывает только собственный сервис; общий singleton не трогаем."""
+        if self._owns_service:
+            self._service.shutdown()
+            self._owns_service = False
 
     # ==================== KLINES ====================
 
     def _fetch_klines(
         self, base_url: str, symbol: str, interval: str, limit: int
     ) -> pd.DataFrame:
-        is_spot = base_url == BINANCE_SPOT
-        url = f"{base_url}/api/v3/klines" if is_spot else f"{base_url}/fapi/v1/klines"
-        raw = self._get_json(
-            url, {"symbol": symbol, "interval": interval, "limit": int(limit)}
+        market = "spot" if base_url == BINANCE_SPOT else "futures"
+        return self._service.get_klines_latest(
+            market,
+            symbol,
+            interval,
+            int(limit),
+            cancel_check=self._cancel_probe,
         )
-        if not isinstance(raw, list) or not raw:
-            return pd.DataFrame()
-        records: list[dict[str, float | int]] = []
-        for row in raw:
-            if not isinstance(row, list) or len(row) < 10:
-                continue
-            try:
-                records.append(
-                    {
-                        "open_time_ms": int(row[0]),
-                        "open": float(row[1]),
-                        "high": float(row[2]),
-                        "low": float(row[3]),
-                        "close": float(row[4]),
-                        "volume": float(row[5]),
-                        "taker_buy": float(row[9]),
-                    }
-                )
-            except (TypeError, ValueError):
-                continue
-        if not records:
-            return pd.DataFrame()
-        frame = pd.DataFrame(records).set_index("open_time_ms").sort_index()
-        return frame[~frame.index.duplicated(keep="last")]
 
     def _fetch_spot_klines(
         self, symbol: str, interval: str, limit: int
     ) -> tuple[pd.DataFrame | None, str | None, str | None]:
-        """Загружает спот-свечи Binance с fallback на тикер без префикса 1000/1000000.
+        """Загружает спот-свечи с резолвингом пары через exchangeInfo."""
+        result = self._service.get_spot_klines(
+            symbol, interval, int(limit), cancel_check=self._cancel_probe
+        )
+        if result.frame is not None and not result.frame.empty:
+            if result.spot_symbol and result.spot_symbol != str(symbol).strip().upper():
+                log.info(
+                    "Binance Spot: для %s используется спотовый тикер %s",
+                    symbol,
+                    result.spot_symbol,
+                    extra={"tool": "OI Regime"},
+                )
+            return result.frame, result.spot_symbol, None
+        return None, None, result.error
 
-        Возвращает (dataframe | None, фактический тикер | None, текст ошибки | None).
-        """
-        candidates = spot_symbol_candidates(symbol)
-        last_error: str | None = None
-        for position, candidate in enumerate(candidates):
-            try:
-                frame = self._fetch_klines(BINANCE_SPOT, candidate, interval, limit)
-            except Exception as exc:
-                last_error = str(exc)
-                frame = None
-            if frame is not None and not frame.empty:
-                if candidate != str(symbol).strip().upper():
-                    log.info(
-                        "Binance Spot: для %s используется спотовый тикер %s",
-                        symbol,
-                        candidate,
-                        extra={"tool": "OI Regime"},
-                    )
-                return frame, candidate, None
-            if frame is not None and frame.empty:
-                last_error = "пустой ответ"
-            if position + 1 >= len(candidates):
-                break
-            log.info(
-                "Binance Spot: тикер %s недоступен (%s), пробуем %s",
-                candidate,
-                last_error,
-                candidates[position + 1],
-                extra={"tool": "OI Regime"},
-            )
-        return None, None, last_error
-
-    # ==================== DERIVATIVE CONTEXT ====================
+    # ==================== ДЕРИВАТИВНЫЙ КОНТЕКСТ ====================
 
     def _fetch_basis_klines(
         self, symbol: str, interval: str, limit: int
     ) -> pd.DataFrame:
         """Исторический premium index (базис) Binance Futures в процентах."""
-        raw = self._get_json(
-            f"{BINANCE_FAPI}/fapi/v1/premiumIndexKlines",
-            {"symbol": symbol, "interval": interval, "limit": int(limit)},
+        return self._service.get_premium_index_klines(
+            symbol, interval, int(limit), cancel_check=self._cancel_probe
         )
-        if not isinstance(raw, list) or not raw:
-            return pd.DataFrame()
-        records: list[dict[str, float]] = []
-        for row in raw:
-            if not isinstance(row, list) or len(row) < 5:
-                continue
-            try:
-                records.append(
-                    {
-                        "open_time_ms": int(row[0]),
-                        "basis_pct": float(row[4]) * 100.0,
-                    }
-                )
-            except (TypeError, ValueError):
-                continue
-        if not records:
-            return pd.DataFrame()
-        frame = pd.DataFrame(records).set_index("open_time_ms").sort_index()
-        return frame[~frame.index.duplicated(keep="last")]
 
     def _fetch_funding_history(
         self, symbol: str, start_ms: int, end_ms: int
     ) -> pd.Series:
-        """История ставки финансирования Binance Futures в процентах (последняя ставка на свечу).
-
-        Binance отдаёт ``fundingRate`` десятичной дробью (0.0001 = 0.01%), поэтому
-        значение переводится в проценты сразу при парсинге.
-        """
-        payload = self._get_json(
-            f"{BINANCE_FAPI}/fapi/v1/fundingRate",
-            {
-                "symbol": symbol,
-                "startTime": int(max(0, start_ms)),
-                "endTime": int(end_ms),
-                "limit": 1000,
-            },
+        """История ставки финансирования Binance Futures в процентах."""
+        return self._service.get_funding_history(
+            symbol, int(start_ms), int(end_ms), cancel_check=self._cancel_probe
         )
-        if not isinstance(payload, list):
-            return pd.Series(dtype=np.float64)
-        collected: dict[int, float] = {}
-        for item in payload:
-            try:
-                collected[int(item["fundingTime"])] = float(item["fundingRate"]) * 100.0
-            except (KeyError, TypeError, ValueError):
-                continue
-        if not collected:
-            return pd.Series(dtype=np.float64)
-        return pd.Series(collected, dtype=np.float64).sort_index()
 
-    def _fetch_premium_index(self, symbol: str) -> tuple[float | None, float | None]:
-        """Текущий базис (%) и ставка финансирования (%) из premiumIndex.
-
-        ``lastFundingRate`` приходит десятичной дробью и переводится в проценты здесь же.
-        """
-        payload = self._get_json(f"{BINANCE_FAPI}/fapi/v1/premiumIndex", {"symbol": symbol})
-        if not isinstance(payload, dict):
-            return None, None
-        basis_pct: float | None = None
-        mark = payload.get("markPrice")
-        index_price = payload.get("indexPrice")
-        if _finite(mark) and _finite(index_price) and float(index_price) > 0:
-            basis_pct = (float(mark) - float(index_price)) / float(index_price) * 100.0
-        funding = (
-            float(payload["lastFundingRate"]) * 100.0
-            if _finite(payload.get("lastFundingRate"))
-            else None
+    def _fetch_premium_index(self, symbol: str) -> PremiumIndex:
+        """Текущий базис, live-ставка и время следующей выплаты."""
+        return self._service.get_premium_index(
+            symbol, cancel_check=self._cancel_probe
         )
-        return basis_pct, funding
-
 
     # ==================== OI HISTORY ====================
 
@@ -472,62 +213,27 @@ class OIRegimeFetcher:
         now_ms: int,
         stage_cb: _STAGE_CB = None,
     ) -> pd.Series:
-        collected: dict[int, float] = {}
-        end_time = now_ms
-        pages = 0
-        while pages < 12:
-            self._check_cancel()
-            if stage_cb is not None:
-                stage_cb("Binance OI history...")
-            payload = self._get_json(
-                f"{BINANCE_FAPI}/futures/data/openInterestHist",
-                {
-                    "symbol": symbol,
-                    "period": period,
-                    "limit": BINANCE_OI_LIMIT,
-                    "endTime": int(end_time),
-                },
-            )
-            if not isinstance(payload, list) or not payload:
-                break
-            for item in payload:
-                try:
-                    collected[int(item["timestamp"])] = float(item["sumOpenInterest"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-            try:
-                oldest = int(payload[0]["timestamp"])
-            except (KeyError, TypeError, ValueError):
-                break
-            pages += 1
-            if len(payload) < BINANCE_OI_LIMIT:
-                break
-            if oldest <= desired_start:
-                break
-            if oldest < now_ms - BINANCE_OI_MAX_AGE_MS - 3_600_000:
-                break
-            end_time = oldest - 1
-
-        if not collected:
-            return pd.Series(dtype=np.float64)
-        ordered = pd.Series(collected, dtype=np.float64).sort_index()
-        return ordered.tail(need_points + 5)
-
-    def _fetch_binance_oi_latest(self, symbol: str, period: str, limit: int = 5) -> pd.Series:
-        payload = self._get_json(
-            f"{BINANCE_FAPI}/futures/data/openInterestHist",
-            {"symbol": symbol, "period": period, "limit": int(limit)},
+        result: OIHistoryResult = self._service.get_oi_history(
+            "binance",
+            symbol,
+            period,
+            int(need_points),
+            int(desired_start),
+            int(now_ms),
+            cancel_check=self._cancel_probe,
         )
-        if not isinstance(payload, list):
-            return pd.Series(dtype=np.float64)
-        collected: dict[int, float] = {}
-        for item in payload:
-            try:
-                collected[int(item["timestamp"])] = float(item["sumOpenInterest"])
-            except (KeyError, TypeError, ValueError):
-                continue
-        return pd.Series(collected, dtype=np.float64).sort_index()
+        return result.series
 
+    def _fetch_binance_oi_latest(
+        self, symbol: str, period: str, limit: int = 5
+    ) -> pd.Series:
+        return self._service.get_oi_latest(
+            "binance",
+            symbol,
+            period,
+            int(limit),
+            cancel_check=self._cancel_probe,
+        )
 
     def _fetch_bybit_oi(
         self,
@@ -537,70 +243,29 @@ class OIRegimeFetcher:
         desired_start: int,
         stage_cb: _STAGE_CB = None,
     ) -> pd.Series:
-        collected: dict[int, float] = {}
-        cursor: str | None = None
-        for _ in range(BYBIT_MAX_PAGES):
-            self._check_cancel()
-            if stage_cb is not None:
-                stage_cb("Bybit OI history...")
-            params: dict[str, object] = {
-                "category": "linear",
-                "symbol": symbol,
-                "intervalTime": bybit_interval,
-                "limit": BYBIT_OI_LIMIT,
-            }
-            if cursor:
-                params["cursor"] = cursor
-            payload = self._get_json(f"{BYBIT_API}/v5/market/open-interest", params)
-            if not isinstance(payload, dict) or payload.get("retCode") != 0:
-                raise RegimeFetchError(f"Ошибка Bybit open-interest: {payload}")
-            result = payload.get("result") or {}
-            items = result.get("list") or []
-            if not items:
-                break
-            oldest = None
-            for item in items:
-                try:
-                    ts = int(item["timestamp"])
-                    value = float(item["openInterest"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                collected[ts] = value
-                oldest = ts if oldest is None else min(oldest, ts)
-            cursor = result.get("nextPageCursor") or None
-            if oldest is None or not cursor:
-                break
-            if oldest <= desired_start:
-                break
-
-        if not collected:
-            return pd.Series(dtype=np.float64)
-        ordered = pd.Series(collected, dtype=np.float64).sort_index()
-        return ordered.tail(need_points + 5)
+        interval = _BYBIT_TO_TF.get(str(bybit_interval), str(bybit_interval))
+        result = self._service.get_oi_history(
+            "bybit",
+            symbol,
+            interval,
+            int(need_points),
+            int(desired_start),
+            _now_ms(),
+            cancel_check=self._cancel_probe,
+        )
+        return result.series
 
     def _fetch_bybit_oi_latest(
         self, symbol: str, bybit_interval: str, limit: int = 5
     ) -> pd.Series:
-        payload = self._get_json(
-            f"{BYBIT_API}/v5/market/open-interest",
-            {
-                "category": "linear",
-                "symbol": symbol,
-                "intervalTime": bybit_interval,
-                "limit": int(limit),
-            },
+        interval = _BYBIT_TO_TF.get(str(bybit_interval), str(bybit_interval))
+        return self._service.get_oi_latest(
+            "bybit",
+            symbol,
+            interval,
+            int(limit),
+            cancel_check=self._cancel_probe,
         )
-        if not isinstance(payload, dict) or payload.get("retCode") != 0:
-            raise RegimeFetchError(f"Ошибка Bybit open-interest: {payload}")
-        collected: dict[int, float] = {}
-        for item in (payload.get("result") or {}).get("list") or []:
-            try:
-                collected[int(item["timestamp"])] = float(item["openInterest"])
-            except (KeyError, TypeError, ValueError):
-                continue
-        return pd.Series(collected, dtype=np.float64).sort_index()
-
-    # ==================== OKX OI ====================
 
     def _fetch_okx_oi(
         self,
@@ -610,115 +275,66 @@ class OIRegimeFetcher:
         desired_start: int,
         stage_cb: _STAGE_CB = None,
     ) -> pd.Series:
-        """История OI OKX (oiCcy — уже в базовой монете, ctVal не нужен)."""
-        collected: dict[int, float] = {}
-        end_ms: int | None = None
-        for _ in range(OKX_MAX_PAGES):
-            self._check_cancel()
-            if stage_cb is not None:
-                stage_cb("OKX OI history...")
-            params: dict[str, object] = {
-                "instId": inst_id,
-                "period": period,
-                "limit": OKX_OI_LIMIT,
-            }
-            if end_ms is not None:
-                params["end"] = int(end_ms)
-            payload = self._get_json(OKX_OI_HISTORY_URL, params)
-            if not isinstance(payload, dict) or str(payload.get("code")) != "0":
-                raise RegimeFetchError(f"Ошибка OKX open-interest-history: {payload}")
-            rows = payload.get("data") or []
-            if not rows:
-                break
-
-            oldest: int | None = None
-            fresh = 0
-            for row in rows:
-                try:
-                    ts = int(row[0])
-                    value = float(row[2])  # oiCcy — OI в базовой монете
-                except (IndexError, TypeError, ValueError):
-                    continue
-                if ts not in collected:
-                    fresh += 1
-                collected[ts] = value
-                oldest = ts if oldest is None else min(oldest, ts)
-
-            if oldest is None or fresh == 0:
-                break
-            if len(rows) < OKX_OI_LIMIT:
-                break
-            if oldest <= desired_start:
-                break
-            end_ms = oldest - 1
-
-        if not collected:
-            return pd.Series(dtype=np.float64)
-        ordered = pd.Series(collected, dtype=np.float64).sort_index()
-        return ordered.tail(need_points + 5)
-
-    def _fetch_okx_oi_latest(self, inst_id: str, period: str, limit: int = 5) -> pd.Series:
-        payload = self._get_json(
-            OKX_OI_HISTORY_URL,
-            {"instId": inst_id, "period": period, "limit": int(limit)},
+        interval = _OKX_TO_TF.get(str(period), str(period))
+        result = self._service.get_oi_history(
+            "okx",
+            inst_id,
+            interval,
+            int(need_points),
+            int(desired_start),
+            _now_ms(),
+            okx_inst_id=inst_id,
+            cancel_check=self._cancel_probe,
         )
-        if not isinstance(payload, dict) or str(payload.get("code")) != "0":
-            raise RegimeFetchError(f"Ошибка OKX open-interest-history: {payload}")
-        collected: dict[int, float] = {}
-        for row in payload.get("data") or []:
-            try:
-                collected[int(row[0])] = float(row[2])
-            except (IndexError, TypeError, ValueError):
-                continue
-        return pd.Series(collected, dtype=np.float64).sort_index()
+        return result.series
+
+    def _fetch_okx_oi_latest(
+        self, inst_id: str, period: str, limit: int = 5
+    ) -> pd.Series:
+        interval = _OKX_TO_TF.get(str(period), str(period))
+        return self._service.get_oi_latest(
+            "okx",
+            inst_id,
+            interval,
+            int(limit),
+            okx_inst_id=inst_id,
+            cancel_check=self._cancel_probe,
+        )
 
     # ==================== LIVE OI ====================
 
     def _fetch_binance_live_oi(self, symbol: str) -> float | None:
-        payload = self._get_json(f"{BINANCE_FAPI}/fapi/v1/openInterest", {"symbol": symbol})
-        if isinstance(payload, dict) and _finite(payload.get("openInterest")):
-            return float(payload["openInterest"])
-        return None
+        value = self._service.get_live_oi(
+            "binance", symbol, cancel_check=self._cancel_probe
+        )
+        return value.value if value is not None else None
 
     def _fetch_bybit_live_oi(self, symbol: str) -> float | None:
-        payload = self._get_json(
-            f"{BYBIT_API}/v5/market/tickers", {"category": "linear", "symbol": symbol}
+        value = self._service.get_live_oi(
+            "bybit", symbol, cancel_check=self._cancel_probe
         )
-        if not isinstance(payload, dict) or payload.get("retCode") != 0:
-            return None
-        items = (payload.get("result") or {}).get("list") or []
-        if not items:
-            return None
-        value = items[0].get("openInterest")
-        return float(value) if _finite(value) else None
+        return value.value if value is not None else None
 
     def _fetch_okx_live_oi(self, inst_id: str) -> tuple[int, float] | None:
-        payload = self._get_json(
-            OKX_OPEN_INTEREST_URL, {"instType": "SWAP", "instId": inst_id}
+        value = self._service.get_live_oi(
+            "okx",
+            inst_id,
+            okx_inst_id=inst_id,
+            cancel_check=self._cancel_probe,
         )
-        if not isinstance(payload, dict) or str(payload.get("code")) != "0":
+        if value is None:
             return None
-        items = payload.get("data") or []
-        if not items:
-            return None
-        item = items[0]
-        if not _finite(item.get("oiCcy")):
-            return None
-        try:
-            ts = int(item.get("ts"))
-        except (TypeError, ValueError):
-            ts = _now_ms()
-        return ts, float(item["oiCcy"])
+        return value.timestamp_ms, value.value
 
-
-
-    # ==================== PUBLIC FETCH ====================
+    # ==================== ВСПОМОГАТЕЛЬНОЕ ====================
 
     @staticmethod
     def _run_parallel(
         tasks: dict[str, Callable[[], object]]
     ) -> tuple[dict[str, object], dict[str, Exception]]:
         """Выполняет независимые загрузки параллельно, собирая результаты и ошибки."""
+        from concurrent.futures import ThreadPoolExecutor
+
         results: dict[str, object] = {}
         errors: dict[str, Exception] = {}
         if not tasks:
@@ -972,9 +588,16 @@ class OIRegimeFetcher:
             funding_series = None
         live_basis_pct: float | None = None
         live_funding_rate: float | None = None
+        next_funding_time_ms: int | None = None
+        mark_price: float | None = None
+        index_price: float | None = None
         premium = results.get("premium_index")
-        if isinstance(premium, tuple):
-            live_basis_pct, live_funding_rate = premium  # type: ignore[misc]
+        if isinstance(premium, PremiumIndex):
+            live_basis_pct = premium.basis_pct
+            live_funding_rate = premium.last_funding_rate_pct
+            next_funding_time_ms = premium.next_funding_time_ms
+            mark_price = premium.mark_price
+            index_price = premium.index_price
         if "basis" in errors or "funding" in errors or "premium_index" in errors:
             log.warning(
                 "Деривативный контекст OI Regime недоступен для %s (%s): %s",
@@ -1005,6 +628,9 @@ class OIRegimeFetcher:
             funding_series=funding_series,
             live_basis_pct=live_basis_pct,
             live_funding_rate=live_funding_rate,
+            next_funding_time_ms=next_funding_time_ms,
+            mark_price=mark_price,
+            index_price=index_price,
         )
 
 
@@ -1261,13 +887,21 @@ class OIRegimeFetcher:
             funding_series = _merge_series(funding_series, funding_patch, closed_needed + 60)
         live_basis_pct = cached.live_basis_pct
         live_funding_rate = cached.live_funding_rate
+        next_funding_time_ms = cached.next_funding_time_ms
+        mark_price = cached.mark_price
+        index_price = cached.index_price
         premium = results.get("premium_index")
-        if isinstance(premium, tuple):
-            fresh_basis, fresh_funding = premium  # type: ignore[misc]
-            if fresh_basis is not None:
-                live_basis_pct = fresh_basis
-            if fresh_funding is not None:
-                live_funding_rate = fresh_funding
+        if isinstance(premium, PremiumIndex):
+            if premium.basis_pct is not None:
+                live_basis_pct = premium.basis_pct
+            if premium.last_funding_rate_pct is not None:
+                live_funding_rate = premium.last_funding_rate_pct
+            if premium.next_funding_time_ms is not None:
+                next_funding_time_ms = premium.next_funding_time_ms
+            if premium.mark_price is not None:
+                mark_price = premium.mark_price
+            if premium.index_price is not None:
+                index_price = premium.index_price
 
         return RawRegimeData(
             symbol=cached.symbol,
@@ -1290,10 +924,10 @@ class OIRegimeFetcher:
             funding_series=funding_series,
             live_basis_pct=live_basis_pct,
             live_funding_rate=live_funding_rate,
+            next_funding_time_ms=next_funding_time_ms,
+            mark_price=mark_price,
+            index_price=index_price,
         )
-
-
-
 
 # ==================== ALIGNMENT ====================
 

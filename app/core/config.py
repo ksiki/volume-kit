@@ -79,6 +79,20 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "OI_SHOW_TRAP_LEVELS": False,
     "OI_SHOW_SPOT_Z": False,
     "OI_SHOW_STANDALONE_ABSORPTION": False,
+    # CVD & OI Flow
+    "CVD_DEFAULT_TIMEFRAME": "1h",
+    "CVD_VISIBLE_BARS": 200,
+    "CVD_REFRESH_SEC": 60,
+    "CVD_CVD_MODE": "window",
+    "CVD_PRICE_MODE": "candles",
+    "CVD_OI_MODE": "line",
+    "CVD_OI_SHOW_EXCHANGES": False,
+    "CVD_SHOW_PRICE": True,
+    "CVD_SHOW_OI": True,
+    "CVD_SHOW_SPOT_CVD": True,
+    "CVD_SHOW_FUT_CVD": True,
+    "CVD_SHOW_FUNDING": True,
+    "CVD_LIVE_ENABLED": True,
 }
 
 
@@ -186,6 +200,19 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
     if oi_timeframe not in ("5m", "15m", "1h", "4h"):
         raise ValueError("OI_DEFAULT_TIMEFRAME должен быть одним из: 5m, 15m, 1h, 4h")
 
+    cvd_timeframe = str(merged["CVD_DEFAULT_TIMEFRAME"]).strip().lower()
+    if cvd_timeframe not in ("5m", "15m", "1h", "4h"):
+        raise ValueError("CVD_DEFAULT_TIMEFRAME должен быть одним из: 5m, 15m, 1h, 4h")
+    cvd_mode = str(merged["CVD_CVD_MODE"]).strip().lower()
+    if cvd_mode not in ("window", "utc"):
+        raise ValueError("CVD_CVD_MODE должен быть 'window' или 'utc'")
+    cvd_price_mode = str(merged["CVD_PRICE_MODE"]).strip().lower()
+    if cvd_price_mode not in ("candles", "line"):
+        raise ValueError("CVD_PRICE_MODE должен быть 'candles' или 'line'")
+    cvd_oi_mode = str(merged["CVD_OI_MODE"]).strip().lower()
+    if cvd_oi_mode not in ("line", "delta"):
+        raise ValueError("CVD_OI_MODE должен быть 'line' или 'delta'")
+
     return {
         "SYMBOL": symbol,
         "SPOT_CLUSTERS": max(1, int(merged["SPOT_CLUSTERS"])),
@@ -238,6 +265,19 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
         "OI_SHOW_STANDALONE_ABSORPTION": bool(
             merged["OI_SHOW_STANDALONE_ABSORPTION"]
         ),
+        "CVD_DEFAULT_TIMEFRAME": cvd_timeframe,
+        "CVD_VISIBLE_BARS": int(_clamp(int(merged["CVD_VISIBLE_BARS"]), 60, 400)),
+        "CVD_REFRESH_SEC": int(_clamp(int(merged["CVD_REFRESH_SEC"]), 0, 120)),
+        "CVD_CVD_MODE": cvd_mode,
+        "CVD_PRICE_MODE": cvd_price_mode,
+        "CVD_OI_MODE": cvd_oi_mode,
+        "CVD_OI_SHOW_EXCHANGES": bool(merged["CVD_OI_SHOW_EXCHANGES"]),
+        "CVD_SHOW_PRICE": bool(merged["CVD_SHOW_PRICE"]),
+        "CVD_SHOW_OI": bool(merged["CVD_SHOW_OI"]),
+        "CVD_SHOW_SPOT_CVD": bool(merged["CVD_SHOW_SPOT_CVD"]),
+        "CVD_SHOW_FUT_CVD": bool(merged["CVD_SHOW_FUT_CVD"]),
+        "CVD_SHOW_FUNDING": bool(merged["CVD_SHOW_FUNDING"]),
+        "CVD_LIVE_ENABLED": bool(merged["CVD_LIVE_ENABLED"]),
     }
 
 
@@ -289,6 +329,19 @@ class AppSettings:
     oi_show_trap_levels: bool
     oi_show_spot_z: bool
     oi_show_standalone_absorption: bool
+    cvd_default_timeframe: str
+    cvd_visible_bars: int
+    cvd_refresh_sec: int
+    cvd_cvd_mode: str
+    cvd_price_mode: str
+    cvd_oi_mode: str
+    cvd_oi_show_exchanges: bool
+    cvd_show_price: bool
+    cvd_show_oi: bool
+    cvd_show_spot_cvd: bool
+    cvd_show_fut_cvd: bool
+    cvd_show_funding: bool
+    cvd_live_enabled: bool
     raw: dict[str, Any]
 
     @classmethod
@@ -343,6 +396,19 @@ class AppSettings:
             oi_show_standalone_absorption=bool(
                 merged["OI_SHOW_STANDALONE_ABSORPTION"]
             ),
+            cvd_default_timeframe=str(merged["CVD_DEFAULT_TIMEFRAME"]).strip().lower(),
+            cvd_visible_bars=int(merged["CVD_VISIBLE_BARS"]),
+            cvd_refresh_sec=int(merged["CVD_REFRESH_SEC"]),
+            cvd_cvd_mode=str(merged["CVD_CVD_MODE"]).strip().lower(),
+            cvd_price_mode=str(merged["CVD_PRICE_MODE"]).strip().lower(),
+            cvd_oi_mode=str(merged["CVD_OI_MODE"]).strip().lower(),
+            cvd_oi_show_exchanges=bool(merged["CVD_OI_SHOW_EXCHANGES"]),
+            cvd_show_price=bool(merged["CVD_SHOW_PRICE"]),
+            cvd_show_oi=bool(merged["CVD_SHOW_OI"]),
+            cvd_show_spot_cvd=bool(merged["CVD_SHOW_SPOT_CVD"]),
+            cvd_show_fut_cvd=bool(merged["CVD_SHOW_FUT_CVD"]),
+            cvd_show_funding=bool(merged["CVD_SHOW_FUNDING"]),
+            cvd_live_enabled=bool(merged["CVD_LIVE_ENABLED"]),
             raw=merged,
         )
 

@@ -35,8 +35,8 @@ class SettingsTool(BaseTool):
 
     def _on_saved(self, cfg: dict[str, Any], recalculate: bool) -> None:
         self.context.host.set_symbol(str(cfg.get("SYMBOL", self.context.config.current.symbol)))
-        if self.context.commands.is_registered("oi_regime.reload_config"):
-            self.context.commands.invoke("oi_regime.reload_config")
+        # Единая шина: инструменты сами решают, изменились ли их параметры.
+        self.context.events.emit_config_changed(self.context.config.current)
         if recalculate:
             self.context.host.switch_tool("calibrator")
         if self.context.commands.is_registered("calibration.mark_stale"):

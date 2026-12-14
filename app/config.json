@@ -90,5 +90,18 @@
   "OI_SHOW_MULTI_BAR": true,
   "OI_SHOW_TRAP_LEVELS": true,
   "OI_SHOW_SPOT_Z": true,
-  "OI_SHOW_STANDALONE_ABSORPTION": true
+  "OI_SHOW_STANDALONE_ABSORPTION": true,
+  "CVD_DEFAULT_TIMEFRAME": "15m",
+  "CVD_VISIBLE_BARS": 400,
+  "CVD_REFRESH_SEC": 60,
+  "CVD_CVD_MODE": "window",
+  "CVD_PRICE_MODE": "candles",
+  "CVD_OI_MODE": "line",
+  "CVD_OI_SHOW_EXCHANGES": false,
+  "CVD_SHOW_PRICE": true,
+  "CVD_SHOW_OI": true,
+  "CVD_SHOW_SPOT_CVD": true,
+  "CVD_SHOW_FUT_CVD": true,
+  "CVD_SHOW_FUNDING": true,
+  "CVD_LIVE_ENABLED": true
 }

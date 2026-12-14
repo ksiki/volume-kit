@@ -1,16 +1,21 @@
 """Базовые абстракции инструментов: контекст, шина команд и протокол оболочки."""
 
+import logging
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Protocol
 
-from app.core.config import ConfigService
+from app.core.config import AppSettings, ConfigService
 
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QWidget
 
+log = logging.getLogger(__name__)
+
 CommandHandler = Callable[..., Any]
 LogCallback = Callable[[dict[str, Any]], None]
+ConfigCallback = Callable[[AppSettings], None]
+SymbolCallback = Callable[[str], None]
 
 
 class CommandBus:
@@ -39,6 +44,49 @@ class CommandBus:
         return handler(*args, **kwargs)
 
 
+class AppEvents:
+    """Лёгкая шина событий приложения для синхронизации инструментов."""
+
+    def __init__(self) -> None:
+        self._config_subscribers: list[ConfigCallback] = []
+        self._symbol_subscribers: list[SymbolCallback] = []
+
+    def subscribe_config(self, callback: ConfigCallback) -> Callable[[], None]:
+        self._config_subscribers.append(callback)
+
+        def _unsubscribe() -> None:
+            if callback in self._config_subscribers:
+                self._config_subscribers.remove(callback)
+
+        return _unsubscribe
+
+    def subscribe_symbol(self, callback: SymbolCallback) -> Callable[[], None]:
+        self._symbol_subscribers.append(callback)
+
+        def _unsubscribe() -> None:
+            if callback in self._symbol_subscribers:
+                self._symbol_subscribers.remove(callback)
+
+        return _unsubscribe
+
+    def emit_config_changed(self, settings: AppSettings) -> None:
+        """Оповещает инструменты о сохранении config.json."""
+        for callback in list(self._config_subscribers):
+            try:
+                callback(settings)
+            except Exception:  # noqa: BLE001 - один инструмент не должен ломать другие
+                log.exception("Ошибка обработчика config_changed")
+
+    def emit_symbol_changed(self, symbol: str) -> None:
+        """Оповещает инструменты о смене текущего тикера."""
+        clean = str(symbol).strip().upper()
+        for callback in list(self._symbol_subscribers):
+            try:
+                callback(clean)
+            except Exception:  # noqa: BLE001 - один инструмент не должен ломать другие
+                log.exception("Ошибка обработчика symbol_changed")
+
+
 class ToolHost(Protocol):
     """Интерфейс главного окна, который видят инструменты."""
 
@@ -65,6 +113,7 @@ class ToolContext:
     config: ConfigService
     host: ToolHost
     commands: CommandBus
+    events: AppEvents = field(default_factory=AppEvents)
 
 
 class BaseTool(ABC):

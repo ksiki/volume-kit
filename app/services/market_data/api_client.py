@@ -1,0 +1,649 @@
+"""HTTP-клиент публичных API Binance/Bybit/OKX для рыночных данных."""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import Callable
+
+import pandas as pd
+import requests
+
+from app.core.http_client import ProxyNotConfiguredError, create_http_session
+from app.core.proxy import sanitize_error
+from app.services.market_data.api_models import (
+    ExchangeInfoLite,
+    LiveOIValue,
+    MarketDataCancelled,
+    MarketDataError,
+    PremiumIndex,
+)
+from app.services.market_data.api_utils import (
+    BINANCE_FAPI,
+    BINANCE_OI_LIMIT,
+    BINANCE_SPOT,
+    BYBIT_API,
+    BYBIT_MAX_PAGES,
+    BYBIT_OI_LIMIT,
+    OKX_MAX_PAGES,
+    OKX_OI_HISTORY_URL,
+    OKX_OI_LIMIT,
+    OKX_OPEN_INTEREST_URL,
+    finite,
+    now_ms,
+)
+
+CancelCheck = Callable[[], object] | None
+
+
+class MarketDataClient:
+    """Низкоуровневые REST-запросы с thread-local сессиями и ретраями."""
+
+    def __init__(self, timeout: tuple[float, float] = (3.05, 8.0)) -> None:
+        self._timeout = timeout
+        self._local = threading.local()
+        self._sessions: list[requests.Session] = []
+        self._sessions_lock = threading.Lock()
+
+    @staticmethod
+    def _check_cancel(cancel_check: CancelCheck) -> None:
+        if cancel_check is None:
+            return
+        if cancel_check():
+            raise MarketDataCancelled("Загрузка рыночных данных отменена")
+
+    def _session_for_thread(self) -> requests.Session:
+        session = getattr(self._local, "session", None)
+        if session is None:
+            session = create_http_session()
+            session.headers.update({"User-Agent": "VolumeKit/1.0 (+market-data)"})
+            self._local.session = session
+            with self._sessions_lock:
+                self._sessions.append(session)
+        return session
+
+    def close_thread_session(self) -> None:
+        session = getattr(self._local, "session", None)
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+            self._local.session = None
+
+    def close(self) -> None:
+        with self._sessions_lock:
+            sessions = list(self._sessions)
+            self._sessions.clear()
+        for session in sessions:
+            try:
+                session.close()
+            except Exception:
+                pass
+        self._local = threading.local()
+
+    def _get_json(
+        self,
+        url: str,
+        params: dict[str, object],
+        cancel_check: CancelCheck = None,
+    ) -> object:
+        last_error: Exception | None = None
+        session = self._session_for_thread()
+        for attempt in range(3):
+            self._check_cancel(cancel_check)
+            try:
+                response = session.get(url, params=params, timeout=self._timeout)
+                if response.status_code in (418, 429) or response.status_code >= 500:
+                    raise requests.HTTPError(
+                        f"HTTP {response.status_code} для {url}", response=response
+                    )
+                response.raise_for_status()
+                return response.json()
+            except ProxyNotConfiguredError:
+                raise
+            except (requests.RequestException, ValueError) as exc:
+                last_error = exc
+                if attempt < 2:
+                    delay = 0.35 * (2**attempt)
+                    response = getattr(exc, "response", None)
+                    if response is not None and getattr(response, "status_code", None) in (
+                        418,
+                        429,
+                    ):
+                        retry_after = response.headers.get("Retry-After")
+                        try:
+                            seconds = float(str(retry_after).strip())
+                        except (TypeError, ValueError):
+                            seconds = None
+                        if seconds is not None:
+                            delay = min(max(seconds, delay), 5.0)
+                    time.sleep(delay)
+                    self._check_cancel(cancel_check)
+        raise MarketDataError(
+            f"Не удалось получить {url}: {sanitize_error(last_error)}"
+        )
+
+    # -------------------- KLINES --------------------
+
+    @staticmethod
+    def _parse_klines(raw: object) -> pd.DataFrame:
+        if not isinstance(raw, list) or not raw:
+            return pd.DataFrame()
+        records: list[dict[str, float | int]] = []
+        for row in raw:
+            if not isinstance(row, list) or len(row) < 10:
+                continue
+            try:
+                close = float(row[4])
+                volume = float(row[5])
+                taker_buy = float(row[9])
+                quote_volume = float(row[7]) if len(row) > 7 else close * volume
+                taker_buy_quote = (
+                    float(row[10]) if len(row) > 10 else close * taker_buy
+                )
+                records.append(
+                    {
+                        "open_time_ms": int(row[0]),
+                        "open": float(row[1]),
+                        "high": float(row[2]),
+                        "low": float(row[3]),
+                        "close": close,
+                        "volume": volume,
+                        "quote_volume": quote_volume,
+                        "taker_buy": taker_buy,
+                        "taker_buy_quote": taker_buy_quote,
+                    }
+                )
+            except (TypeError, ValueError):
+                continue
+        if not records:
+            return pd.DataFrame()
+        frame = pd.DataFrame(records).set_index("open_time_ms").sort_index()
+        return frame[~frame.index.duplicated(keep="last")]
+
+    @staticmethod
+    def _interval_ms(interval: str) -> int:
+        clean = str(interval).strip().lower()
+        if clean.endswith("m"):
+            return int(clean[:-1]) * 60_000
+        if clean.endswith("h"):
+            return int(clean[:-1]) * 3_600_000
+        if clean.endswith("d"):
+            return int(clean[:-1]) * 86_400_000
+        return 3_600_000
+
+    @staticmethod
+    def _klines_url(market: str) -> str:
+        from app.services.market_data.api_utils import BINANCE_FAPI, BINANCE_SPOT
+
+        return (
+            f"{BINANCE_SPOT}/api/v3/klines"
+            if market == "spot"
+            else f"{BINANCE_FAPI}/fapi/v1/klines"
+        )
+
+    def get_klines_latest(
+        self,
+        market: str,
+        symbol: str,
+        interval: str,
+        limit: int,
+        *,
+        cancel_check: CancelCheck = None,
+    ) -> pd.DataFrame:
+        """Последние ``limit`` свечей (spot или USDⓈ-M futures)."""
+        raw = self._get_json(
+            self._klines_url(market),
+            {"symbol": symbol, "interval": interval, "limit": int(limit)},
+            cancel_check,
+        )
+        return self._parse_klines(raw)
+
+    def get_klines_window(
+        self,
+        market: str,
+        symbol: str,
+        interval: str,
+        start_ms: int,
+        end_ms: int,
+        *,
+        limit_per_page: int = 1000,
+        max_pages: int = 12,
+        cancel_check: CancelCheck = None,
+    ) -> pd.DataFrame:
+        """История свечей с пагинацией по ``startTime``/``endTime`` (вперёд)."""
+        step_ms = self._interval_ms(interval)
+        cursor = int(max(0, start_ms))
+        end = int(end_ms)
+        frames: list[pd.DataFrame] = []
+        for _ in range(max(1, int(max_pages))):
+            self._check_cancel(cancel_check)
+            raw = self._get_json(
+                self._klines_url(market),
+                {
+                    "symbol": symbol,
+                    "interval": interval,
+                    "startTime": cursor,
+                    "endTime": end,
+                    "limit": int(limit_per_page),
+                },
+                cancel_check,
+            )
+            frame = self._parse_klines(raw)
+            if frame.empty:
+                break
+            frames.append(frame)
+            last = int(frame.index[-1])
+            if last >= end or len(frame) < int(limit_per_page):
+                break
+            cursor = last + step_ms
+        if not frames:
+            return pd.DataFrame()
+        result = pd.concat(frames)
+        result = result[~result.index.duplicated(keep="last")].sort_index()
+        return result.loc[(result.index >= start_ms) & (result.index <= end_ms)]
+
+    # -------------------- ДЕРИВАТИВЫ --------------------
+
+    def get_premium_index_klines(
+        self,
+        symbol: str,
+        interval: str,
+        limit: int,
+        *,
+        cancel_check: CancelCheck = None,
+    ) -> pd.DataFrame:
+        """Исторический premium index (базис) Binance Futures в процентах."""
+        raw = self._get_json(
+            f"{BINANCE_FAPI}/fapi/v1/premiumIndexKlines",
+            {"symbol": symbol, "interval": interval, "limit": int(limit)},
+            cancel_check,
+        )
+        if not isinstance(raw, list) or not raw:
+            return pd.DataFrame()
+        records: list[dict[str, float]] = []
+        for row in raw:
+            if not isinstance(row, list) or len(row) < 5:
+                continue
+            try:
+                records.append(
+                    {
+                        "open_time_ms": int(row[0]),
+                        "basis_pct": float(row[4]) * 100.0,
+                    }
+                )
+            except (TypeError, ValueError):
+                continue
+        if not records:
+            return pd.DataFrame()
+        frame = pd.DataFrame(records).set_index("open_time_ms").sort_index()
+        return frame[~frame.index.duplicated(keep="last")]
+
+    def get_funding_history(
+        self,
+        symbol: str,
+        start_ms: int,
+        end_ms: int,
+        *,
+        cancel_check: CancelCheck = None,
+    ) -> pd.Series:
+        """История ставки финансирования Binance Futures в процентах."""
+        payload = self._get_json(
+            f"{BINANCE_FAPI}/fapi/v1/fundingRate",
+            {
+                "symbol": symbol,
+                "startTime": int(max(0, start_ms)),
+                "endTime": int(end_ms),
+                "limit": 1000,
+            },
+            cancel_check,
+        )
+        if not isinstance(payload, list):
+            return pd.Series(dtype=float)
+        collected: dict[int, float] = {}
+        for item in payload:
+            try:
+                collected[int(item["fundingTime"])] = float(item["fundingRate"]) * 100.0
+            except (KeyError, TypeError, ValueError):
+                continue
+        if not collected:
+            return pd.Series(dtype=float)
+        return pd.Series(collected, dtype=float).sort_index()
+
+    def get_premium_index(
+        self, symbol: str, *, cancel_check: CancelCheck = None
+    ) -> PremiumIndex:
+        """Текущий базис, live-ставка и время следующей выплаты."""
+        payload = self._get_json(
+            f"{BINANCE_FAPI}/fapi/v1/premiumIndex", {"symbol": symbol}, cancel_check
+        )
+        if not isinstance(payload, dict):
+            return PremiumIndex()
+        mark = payload.get("markPrice")
+        index_price = payload.get("indexPrice")
+        basis_pct: float | None = None
+        if finite(mark) and finite(index_price) and float(index_price) > 0:
+            basis_pct = (float(mark) - float(index_price)) / float(index_price) * 100.0
+        funding = (
+            float(payload["lastFundingRate"]) * 100.0
+            if finite(payload.get("lastFundingRate"))
+            else None
+        )
+        next_funding = (
+            int(payload["nextFundingTime"])
+            if finite(payload.get("nextFundingTime"))
+            else None
+        )
+        return PremiumIndex(
+            mark_price=float(mark) if finite(mark) else None,
+            index_price=float(index_price) if finite(index_price) else None,
+            basis_pct=basis_pct,
+            last_funding_rate_pct=funding,
+            next_funding_time_ms=next_funding,
+        )
+
+    def get_spot_exchange_info(
+        self, *, cancel_check: CancelCheck = None
+    ) -> ExchangeInfoLite:
+        """Список активных спотовых пар Binance (один запрос, кэшируется сервисом)."""
+        try:
+            payload = self._get_json(
+                f"{BINANCE_SPOT}/api/v3/exchangeInfo", {}, cancel_check
+            )
+        except MarketDataCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 - справочник не критичен
+            # Проброс пользовательской отмены: callback может бросить своё исключение.
+            self._check_cancel(cancel_check)
+            return ExchangeInfoLite(symbols=frozenset(), error=str(exc))
+        if not isinstance(payload, dict):
+            return ExchangeInfoLite(symbols=frozenset(), error="пустой ответ exchangeInfo")
+        symbols: set[str] = set()
+        for item in payload.get("symbols") or []:
+            try:
+                if str(item.get("status")) == "TRADING":
+                    symbols.add(str(item["symbol"]).strip().upper())
+            except (KeyError, TypeError):
+                continue
+        return ExchangeInfoLite(symbols=frozenset(symbols))
+
+    # -------------------- OI HISTORY --------------------
+
+    def get_binance_oi_history(
+        self,
+        symbol: str,
+        period: str,
+        need_points: int,
+        desired_start: int,
+        now_ms_value: int,
+        *,
+        cancel_check: CancelCheck = None,
+    ) -> pd.Series:
+        collected: dict[int, float] = {}
+        end_time = int(now_ms_value)
+        pages = 0
+        while pages < 12:
+            self._check_cancel(cancel_check)
+            payload = self._get_json(
+                f"{BINANCE_FAPI}/futures/data/openInterestHist",
+                {
+                    "symbol": symbol,
+                    "period": period,
+                    "limit": BINANCE_OI_LIMIT,
+                    "endTime": int(end_time),
+                },
+                cancel_check,
+            )
+            if not isinstance(payload, list) or not payload:
+                break
+            for item in payload:
+                try:
+                    collected[int(item["timestamp"])] = float(item["sumOpenInterest"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+            try:
+                oldest = int(payload[0]["timestamp"])
+            except (KeyError, TypeError, ValueError):
+                break
+            pages += 1
+            if len(payload) < BINANCE_OI_LIMIT:
+                break
+            if oldest <= desired_start:
+                break
+            if oldest < now_ms_value - 30 * 24 * 60 * 60 * 1000 - 3_600_000:
+                break
+            end_time = oldest - 1
+
+        if not collected:
+            return pd.Series(dtype=float)
+        return pd.Series(collected, dtype=float).sort_index().tail(need_points + 5)
+
+    def get_binance_oi_latest(
+        self,
+        symbol: str,
+        period: str,
+        limit: int = 5,
+        *,
+        cancel_check: CancelCheck = None,
+    ) -> pd.Series:
+        payload = self._get_json(
+            f"{BINANCE_FAPI}/futures/data/openInterestHist",
+            {"symbol": symbol, "period": period, "limit": int(limit)},
+            cancel_check,
+        )
+        if not isinstance(payload, list):
+            return pd.Series(dtype=float)
+        collected: dict[int, float] = {}
+        for item in payload:
+            try:
+                collected[int(item["timestamp"])] = float(item["sumOpenInterest"])
+            except (KeyError, TypeError, ValueError):
+                continue
+        return pd.Series(collected, dtype=float).sort_index()
+
+    def get_bybit_oi_history(
+        self,
+        symbol: str,
+        bybit_interval: str,
+        need_points: int,
+        desired_start: int,
+        *,
+        cancel_check: CancelCheck = None,
+    ) -> pd.Series:
+        collected: dict[int, float] = {}
+        cursor: str | None = None
+        for _ in range(BYBIT_MAX_PAGES):
+            self._check_cancel(cancel_check)
+            params: dict[str, object] = {
+                "category": "linear",
+                "symbol": symbol,
+                "intervalTime": bybit_interval,
+                "limit": BYBIT_OI_LIMIT,
+            }
+            if cursor:
+                params["cursor"] = cursor
+            payload = self._get_json(
+                f"{BYBIT_API}/v5/market/open-interest", params, cancel_check
+            )
+            if not isinstance(payload, dict) or payload.get("retCode") != 0:
+                raise MarketDataError(f"Ошибка Bybit open-interest: {payload}")
+            result = payload.get("result") or {}
+            items = result.get("list") or []
+            if not items:
+                break
+            oldest = None
+            for item in items:
+                try:
+                    ts = int(item["timestamp"])
+                    value = float(item["openInterest"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                collected[ts] = value
+                oldest = ts if oldest is None else min(oldest, ts)
+            cursor = result.get("nextPageCursor") or None
+            if oldest is None or not cursor:
+                break
+            if oldest <= desired_start:
+                break
+
+        if not collected:
+            return pd.Series(dtype=float)
+        return pd.Series(collected, dtype=float).sort_index().tail(need_points + 5)
+
+    def get_bybit_oi_latest(
+        self,
+        symbol: str,
+        bybit_interval: str,
+        limit: int = 5,
+        *,
+        cancel_check: CancelCheck = None,
+    ) -> pd.Series:
+        payload = self._get_json(
+            f"{BYBIT_API}/v5/market/open-interest",
+            {
+                "category": "linear",
+                "symbol": symbol,
+                "intervalTime": bybit_interval,
+                "limit": int(limit),
+            },
+            cancel_check,
+        )
+        if not isinstance(payload, dict) or payload.get("retCode") != 0:
+            raise MarketDataError(f"Ошибка Bybit open-interest: {payload}")
+        collected: dict[int, float] = {}
+        for item in (payload.get("result") or {}).get("list") or []:
+            try:
+                collected[int(item["timestamp"])] = float(item["openInterest"])
+            except (KeyError, TypeError, ValueError):
+                continue
+        return pd.Series(collected, dtype=float).sort_index()
+
+    # -------------------- OKX OI --------------------
+
+    def get_okx_oi_history(
+        self,
+        inst_id: str,
+        period: str,
+        need_points: int,
+        desired_start: int,
+        *,
+        cancel_check: CancelCheck = None,
+    ) -> pd.Series:
+        """История OI OKX (oiCcy — уже в базовой монете, ctVal не нужен)."""
+        collected: dict[int, float] = {}
+        end_ms: int | None = None
+        for _ in range(OKX_MAX_PAGES):
+            self._check_cancel(cancel_check)
+            params: dict[str, object] = {
+                "instId": inst_id,
+                "period": period,
+                "limit": OKX_OI_LIMIT,
+            }
+            if end_ms is not None:
+                params["end"] = int(end_ms)
+            payload = self._get_json(OKX_OI_HISTORY_URL, params, cancel_check)
+            if not isinstance(payload, dict) or str(payload.get("code")) != "0":
+                raise MarketDataError(f"Ошибка OKX open-interest-history: {payload}")
+            rows = payload.get("data") or []
+            if not rows:
+                break
+
+            oldest: int | None = None
+            fresh = 0
+            for row in rows:
+                try:
+                    ts = int(row[0])
+                    value = float(row[2])  # oiCcy — OI в базовой монете
+                except (IndexError, TypeError, ValueError):
+                    continue
+                if ts not in collected:
+                    fresh += 1
+                collected[ts] = value
+                oldest = ts if oldest is None else min(oldest, ts)
+
+            if oldest is None or fresh == 0:
+                break
+            if len(rows) < OKX_OI_LIMIT:
+                break
+            if oldest <= desired_start:
+                break
+            end_ms = oldest - 1
+
+        if not collected:
+            return pd.Series(dtype=float)
+        return pd.Series(collected, dtype=float).sort_index().tail(need_points + 5)
+
+    def get_okx_oi_latest(
+        self,
+        inst_id: str,
+        period: str,
+        limit: int = 5,
+        *,
+        cancel_check: CancelCheck = None,
+    ) -> pd.Series:
+        payload = self._get_json(
+            OKX_OI_HISTORY_URL,
+            {"instId": inst_id, "period": period, "limit": int(limit)},
+            cancel_check,
+        )
+        if not isinstance(payload, dict) or str(payload.get("code")) != "0":
+            raise MarketDataError(f"Ошибка OKX open-interest-history: {payload}")
+        collected: dict[int, float] = {}
+        for row in payload.get("data") or []:
+            try:
+                collected[int(row[0])] = float(row[2])
+            except (IndexError, TypeError, ValueError):
+                continue
+        return pd.Series(collected, dtype=float).sort_index()
+
+    # -------------------- LIVE OI --------------------
+
+    def get_binance_live_oi(
+        self, symbol: str, *, cancel_check: CancelCheck = None
+    ) -> float | None:
+        payload = self._get_json(
+            f"{BINANCE_FAPI}/fapi/v1/openInterest", {"symbol": symbol}, cancel_check
+        )
+        if isinstance(payload, dict) and finite(payload.get("openInterest")):
+            return float(payload["openInterest"])
+        return None
+
+    def get_bybit_live_oi(
+        self, symbol: str, *, cancel_check: CancelCheck = None
+    ) -> float | None:
+        payload = self._get_json(
+            f"{BYBIT_API}/v5/market/tickers",
+            {"category": "linear", "symbol": symbol},
+            cancel_check,
+        )
+        if not isinstance(payload, dict) or payload.get("retCode") != 0:
+            return None
+        items = (payload.get("result") or {}).get("list") or []
+        if not items:
+            return None
+        value = items[0].get("openInterest")
+        return float(value) if finite(value) else None
+
+    def get_okx_live_oi(
+        self, inst_id: str, *, cancel_check: CancelCheck = None
+    ) -> LiveOIValue | None:
+        payload = self._get_json(
+            OKX_OPEN_INTEREST_URL,
+            {"instType": "SWAP", "instId": inst_id},
+            cancel_check,
+        )
+        if not isinstance(payload, dict) or str(payload.get("code")) != "0":
+            return None
+        items = payload.get("data") or []
+        if not items:
+            return None
+        item = items[0]
+        if not finite(item.get("oiCcy")):
+            return None
+        try:
+            ts = int(item.get("ts"))
+        except (TypeError, ValueError):
+            ts = now_ms()
+        return LiveOIValue(timestamp_ms=ts, value=float(item["oiCcy"]))
+
