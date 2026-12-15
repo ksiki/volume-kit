@@ -1,9 +1,7 @@
 """Встроенная страница стороннего веб-инструмента с выделением нужного div."""
 
-from app.core.paths import WEB_PROFILE_DIR
-from app.tools.web.isolation_js import build_isolation_js
-from app.ui.widgets import repolish
-
+import logging
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
@@ -11,11 +9,19 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QProgressBar,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
+
+from app.core.config import ConfigService
+from app.core.paths import WEB_PROFILE_DIR
+from app.tools.web.isolation_js import build_isolation_js
+from app.ui.widgets import repolish
+
+log = logging.getLogger(__name__)
 
 try:
     from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
@@ -24,6 +30,29 @@ try:
     WEBENGINE_AVAILABLE = True
 except ImportError:
     WEBENGINE_AVAILABLE = False
+
+
+def normalize_query_string(raw: str) -> str:
+    """Убирает пробелы и ведущие '?' / '&' из пользовательской query-строки."""
+    return str(raw).strip().lstrip("?&").strip()
+
+
+def build_url_with_query(base_url: str, query: str) -> str:
+    """Сливает query-строку с параметрами базовой ссылки.
+
+    Пользовательские параметры дописываются к базовым; совпадающие ключи
+    перекрываются пользовательскими значениями.
+    """
+    clean = normalize_query_string(query)
+    parts = urlsplit(base_url)
+    params: dict[str, str] = dict(parse_qsl(parts.query, keep_blank_values=True))
+    if clean:
+        for key, value in parse_qsl(clean, keep_blank_values=True):
+            params[key] = value
+    new_query = urlencode(params)
+    return urlunsplit(
+        (parts.scheme, parts.netloc, parts.path, new_query, parts.fragment)
+    )
 
 
 _SHARED_PROFILE: "QWebEngineProfile | None" = None
@@ -60,11 +89,17 @@ class WebToolPage(QWidget):
         url: str,
         target_class: str,
         parent: QWidget | None = None,
+        config: ConfigService | None = None,
+        query_config_key: str | None = None,
     ) -> None:
         super().__init__(parent)
         self._title = title
-        self._url = url
+        self._base_url = url
         self._target_class = target_class
+        self._config = config
+        self._query_config_key = query_config_key
+        self._query = self._load_saved_query()
+        self._url = build_url_with_query(self._base_url, self._query)
         self._loaded = False
         self._isolated = True
         self._zoom = 1.0
@@ -80,13 +115,19 @@ class WebToolPage(QWidget):
         # Компактный тулбар инструмента
         toolbar = QFrame()
         toolbar.setObjectName("WebToolbar")
-        tb_lay = QHBoxLayout(toolbar)
-        tb_lay.setContentsMargins(16, 8, 16, 8)
-        tb_lay.setSpacing(8)
+        tb_outer = QVBoxLayout(toolbar)
+        tb_outer.setContentsMargins(16, 8, 16, 8)
+        tb_outer.setSpacing(6)
+
+        tb_row = QHBoxLayout()
+        tb_row.setContentsMargins(0, 0, 0, 0)
+        tb_row.setSpacing(8)
+        tb_lay = tb_row
 
         lbl_url = QLabel(self._url)
         lbl_url.setObjectName("ScaleMeta")
         lbl_url.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._url_lbl = lbl_url
 
         self._status_lbl = QLabel("Ожидание открытия...")
         self._status_lbl.setObjectName("SettingsHint")
@@ -124,7 +165,7 @@ class WebToolPage(QWidget):
 
         btn_ext = QPushButton("Открыть в браузере ↗")
         btn_ext.setObjectName("SecondaryBtn")
-        btn_ext.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(self._url)))
+        btn_ext.clicked.connect(self._open_in_browser)
 
         tb_lay.addWidget(lbl_url)
         tb_lay.addSpacing(8)
@@ -136,6 +177,10 @@ class WebToolPage(QWidget):
         tb_lay.addWidget(btn_zoom_in)
         tb_lay.addWidget(btn_reload)
         tb_lay.addWidget(btn_ext)
+        tb_outer.addLayout(tb_row)
+
+        # Строка пользовательских query-параметров ссылки (сохраняется в config.json)
+        tb_outer.addLayout(self._build_query_row())
 
         root.addWidget(toolbar)
 
@@ -167,6 +212,95 @@ class WebToolPage(QWidget):
         self._view.loadFinished.connect(self._on_load_finished)
 
         root.addWidget(self._view, 1)
+
+    def _build_query_row(self) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+
+        lbl = QLabel("Query:")
+        lbl.setObjectName("SettingsHint")
+
+        self._query_edit = QLineEdit(self._query)
+        self._query_edit.setPlaceholderText(
+            "Доп. параметры ссылки, например: interval=1h&pair=Binance_BTCUSDT"
+        )
+        self._query_edit.setToolTip(
+            "Параметры дописываются к базовой ссылке; совпадающие ключи "
+            "перекрывают базовые.\n"
+            "Enter или «Применить» — перезагрузить страницу с новыми параметрами.\n"
+            "Значение сохраняется автоматически."
+        )
+        self._query_edit.returnPressed.connect(self._apply_query_from_edit)
+        self._query_edit.editingFinished.connect(self._apply_query_from_edit)
+
+        btn_apply = QPushButton("Применить")
+        btn_apply.setObjectName("SecondaryBtn")
+        btn_apply.clicked.connect(self._apply_query_from_edit)
+
+        btn_clear = QPushButton("×")
+        btn_clear.setObjectName("SecondaryBtn")
+        btn_clear.setFixedWidth(32)
+        btn_clear.setToolTip("Очистить дополнительные параметры")
+        btn_clear.clicked.connect(self._clear_query)
+
+        row.addWidget(lbl)
+        row.addWidget(self._query_edit, 1)
+        row.addWidget(btn_apply)
+        row.addWidget(btn_clear)
+        return row
+
+    # ==================== QUERY-ПАРАМЕТРЫ ССЫЛКИ ====================
+
+    def _load_saved_query(self) -> str:
+        if self._config is None or not self._query_config_key:
+            return ""
+        try:
+            raw = self._config.load_raw()
+        except Exception:
+            log.warning(
+                "Не удалось прочитать query-параметры для %s из config.json",
+                self._title,
+                exc_info=True,
+            )
+            return ""
+        return normalize_query_string(raw.get(self._query_config_key, "") or "")
+
+    def _save_query(self, query: str) -> None:
+        if self._config is None or not self._query_config_key:
+            return
+        try:
+            self._config.patch_raw({self._query_config_key: query})
+        except Exception:
+            log.warning(
+                "Не удалось сохранить query-параметры для %s в config.json",
+                self._title,
+                exc_info=True,
+            )
+
+    def _apply_query_from_edit(self) -> None:
+        self._apply_query(self._query_edit.text())
+
+    def _clear_query(self) -> None:
+        self._query_edit.setText("")
+        self._apply_query("")
+
+    def _apply_query(self, raw_text: str) -> None:
+        clean = normalize_query_string(raw_text)
+        if self._query_edit.text() != clean:
+            self._query_edit.setText(clean)
+        if clean == self._query:
+            return
+        self._query = clean
+        self._url = build_url_with_query(self._base_url, self._query)
+        self._url_lbl.setText(self._url)
+        self._save_query(clean)
+        if self._view is not None:
+            self._loaded = True
+            self._view.setUrl(QUrl(self._url))
+
+    def _open_in_browser(self) -> None:
+        QDesktopServices.openUrl(QUrl(self._url))
 
     def _build_missing_webengine_placeholder(self, root: QVBoxLayout) -> None:
         wrap = QWidget()

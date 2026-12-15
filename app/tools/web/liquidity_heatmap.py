@@ -30,6 +30,8 @@ class LiquidityHeatmapTool(BaseTool):
             title="Liquidity Heatmap (BTC)",
             url=COINGLASS_OB_URL,
             target_class=COINGLASS_OB_CLASS,
+            config=self.context.config,
+            query_config_key="OB_HEATMAP_QUERY",
         )
 
     def on_shown(self) -> None:

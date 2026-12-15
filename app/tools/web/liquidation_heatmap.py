@@ -30,6 +30,8 @@ class LiquidationHeatmapTool(BaseTool):
             title="Liquidation Heatmap (Binance BTCUSDT)",
             url=COINGLASS_LIQ_URL,
             target_class=COINGLASS_LIQ_CLASS,
+            config=self.context.config,
+            query_config_key="LIQ_HEATMAP_QUERY",
         )
 
     def on_shown(self) -> None:

@@ -156,6 +156,9 @@ class SettingsPage(QWidget):
         # Строка 5: CVD & OI Flow
         main_lay.addWidget(self._build_cvd_oi_flow_card())
 
+        # Строка 6: Веб-инструменты Coinglass
+        main_lay.addWidget(self._build_web_tools_card())
+
         main_lay.addStretch(1)
         scroll.setWidget(content)
         root.addWidget(scroll, 1)
@@ -597,6 +600,33 @@ class SettingsPage(QWidget):
         lay.addLayout(grid)
         return card
 
+    def _build_web_tools_card(self) -> QFrame:
+        card, lay = _make_section_card(
+            "Веб-инструменты (Coinglass)",
+            "Дополнительные query-параметры ссылки для Liquidation Heatmap и "
+            "Liquidity Heatmap. Параметры дописываются к базовой ссылке; "
+            "совпадающие ключи перекрывают базовые. Те же значения можно "
+            "редактировать прямо в окне инструмента.",
+        )
+
+        form = QFormLayout()
+        form.setSpacing(10)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+
+        self._liq_query_edit = QLineEdit()
+        self._liq_query_edit.setPlaceholderText("например: interval=1h&pair=Binance_BTCUSDT")
+        self._liq_query_edit.setToolTip("Ключ конфига: LIQ_HEATMAP_QUERY")
+
+        self._ob_query_edit = QLineEdit()
+        self._ob_query_edit.setPlaceholderText("например: interval=1h")
+        self._ob_query_edit.setToolTip("Ключ конфига: OB_HEATMAP_QUERY")
+
+        form.addRow("Liquidation Heatmap (LIQ_HEATMAP_QUERY):", self._liq_query_edit)
+        form.addRow("Liquidity Heatmap (OB_HEATMAP_QUERY):", self._ob_query_edit)
+
+        lay.addLayout(form)
+        return card
+
     # ==================== ЗАГРУЗКА / СБОР ДАННЫХ ====================
 
     def load_from_disk(self) -> None:
@@ -687,6 +717,9 @@ class SettingsPage(QWidget):
             bool(cfg.get("CVD_SHOW_FUNDING", True))
         )
         self._cvd_live_cb.setChecked(bool(cfg.get("CVD_LIVE_ENABLED", True)))
+
+        self._liq_query_edit.setText(str(cfg.get("LIQ_HEATMAP_QUERY", "") or ""))
+        self._ob_query_edit.setText(str(cfg.get("OB_HEATMAP_QUERY", "") or ""))
 
         # Таблица ТФ -> ATR / Half-Life
         atr_map: dict[str, Any] = cfg.get("ATR_LOOKBACK_DAYS", {})
@@ -811,6 +844,8 @@ class SettingsPage(QWidget):
             "CVD_SHOW_FUT_CVD": self._cvd_show_fut_cb.isChecked(),
             "CVD_SHOW_FUNDING": self._cvd_show_funding_cb.isChecked(),
             "CVD_LIVE_ENABLED": self._cvd_live_cb.isChecked(),
+            "LIQ_HEATMAP_QUERY": self._liq_query_edit.text().strip().lstrip("?&").strip(),
+            "OB_HEATMAP_QUERY": self._ob_query_edit.text().strip().lstrip("?&").strip(),
         })
         return cfg
 

@@ -93,6 +93,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "CVD_SHOW_FUT_CVD": True,
     "CVD_SHOW_FUNDING": True,
     "CVD_LIVE_ENABLED": True,
+    # Веб-инструменты Coinglass: дополнительные query-параметры ссылки
+    "LIQ_HEATMAP_QUERY": "",
+    "OB_HEATMAP_QUERY": "",
 }
 
 
@@ -137,6 +140,11 @@ def _load_or_create_config(config_path: Path) -> dict[str, Any]:
         print(f"[Config] В {config_path.name} добавлены недостающие параметры: {', '.join(missing_keys)}")
 
     return merged
+
+
+def _normalize_query(raw: Any) -> str:
+    """Приводит query-строку к виду без ведущих '?' и '&'."""
+    return str(raw).strip().lstrip("?&").strip()
 
 
 def _parse_int_map(raw: dict[str, Any]) -> dict[int, int]:
@@ -278,6 +286,8 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
         "CVD_SHOW_FUT_CVD": bool(merged["CVD_SHOW_FUT_CVD"]),
         "CVD_SHOW_FUNDING": bool(merged["CVD_SHOW_FUNDING"]),
         "CVD_LIVE_ENABLED": bool(merged["CVD_LIVE_ENABLED"]),
+        "LIQ_HEATMAP_QUERY": _normalize_query(merged["LIQ_HEATMAP_QUERY"]),
+        "OB_HEATMAP_QUERY": _normalize_query(merged["OB_HEATMAP_QUERY"]),
     }
 
 

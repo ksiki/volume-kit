@@ -103,5 +103,7 @@
   "CVD_SHOW_SPOT_CVD": true,
   "CVD_SHOW_FUT_CVD": true,
   "CVD_SHOW_FUNDING": true,
-  "CVD_LIVE_ENABLED": true
+  "CVD_LIVE_ENABLED": true,
+  "LIQ_HEATMAP_QUERY": "model=3",
+  "OB_HEATMAP_QUERY": ""
 }
