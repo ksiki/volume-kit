@@ -17,6 +17,7 @@ DEFAULT_VIEW_BARS = 110
 MIN_VIEW_BARS = 20
 PRICE_PAD_FRAC = 0.07
 MULTI_RIBBON_HEIGHT = 22.0
+PRICE_AXIS_WIDTH = 70.0
 
 
 @dataclass(frozen=True)
@@ -266,10 +267,17 @@ def layout_rects(
     show_zscore: bool,
     show_multi_bar: bool,
     ribbon_height: float = MULTI_RIBBON_HEIGHT,
+    right_axis_width: float = PRICE_AXIS_WIDTH,
 ) -> tuple[RectF, RectF | None, RectF | None]:
-    """Разбиение области виджета на цену, ленту М-бар и подграфик Z."""
+    """Разбиение области виджета на цену, ленту М-бар и подграфик Z.
+
+    ``right_axis_width`` — ширина правой оси цены (подписи сетки, теги
+    ``LIVE <цена>`` и ``Погл./Набор <цена>``). Виджет вычисляет её по
+    ``QFontMetrics``, чтобы теги не обрезались; по умолчанию — 70 px.
+    """
     left = 10.0
-    right = max(left + 40.0, width - 70.0)
+    axis_width = max(40.0, float(right_axis_width))
+    right = max(left + 40.0, width - axis_width)
     top = 12.0
     bottom = max(top + 40.0, height - 26.0)
     total = bottom - top

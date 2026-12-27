@@ -5,7 +5,7 @@ from typing import Any, cast
 from PySide6.QtWidgets import QWidget
 
 from app.core.logging_setup import log_event
-from app.core.tools import BaseTool, ToolContext, register_tool
+from app.core.tools import BaseTool, ToolContext, register_tool, shutdown_worker
 from app.tools.calibrator.page import CalibratorPage
 from app.ui.workers.calibration_worker import CalibrationWorker
 
@@ -95,10 +95,9 @@ class CalibratorTool(BaseTool):
     def _on_copied(self, label: str, value: str) -> None:
         self.context.host.show_toast(f"✓ Скопировано ({label}): {value}")
 
-    def shutdown(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.requestInterruption()
-            # Сетевые загрузки могут блокировать поток дольше wait: жёсткий откат при закрытии
-            if not self._worker.wait(800):
-                self._worker.terminate()
-                self._worker.wait(500)
+    def shutdown(self, timeout: float = 1.0) -> None:
+        worker = self._worker
+        self._worker = None
+        # Сетевые загрузки могут блокировать поток дольше wait: жёсткий бюджет
+        shutdown_worker(worker, max(0.05, float(timeout)), label="Calibrator")
+        super().shutdown(timeout)

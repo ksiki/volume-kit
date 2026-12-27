@@ -86,12 +86,13 @@
   "OI_SPOT_DEAD_EXTREME_OI_Z": 2.5,
   "OI_USE_BYBIT": true,
   "OI_USE_OKX": true,
-  "OI_VISIBLE_BARS": 600,
+  "OI_VISIBLE_BARS": 1000,
   "OI_REFRESH_SEC": 60,
   "OI_ONLY_ABSORPTION": false,
   "OI_HIDE_WEAK_NO_SPOT": true,
   "OI_HIDE_CLOSES": true,
   "OI_SHOW_Z_SUBPLOT": true,
+  "OI_SHOW_FEED": false,
   "OI_LIVE_ENABLED": true,
   "OI_TF_AUTO_PROFILE": true,
   "OI_TF_PROFILES": {
@@ -137,7 +138,7 @@
   "OI_SHOW_SPOT_Z": true,
   "OI_SHOW_STANDALONE_ABSORPTION": false,
   "OI_ANOMALY_BG": "medium",
-  "CVD_DEFAULT_TIMEFRAME": "15m",
+  "CVD_DEFAULT_TIMEFRAME": "1h",
   "CVD_VISIBLE_BARS": 400,
   "CVD_REFRESH_SEC": 60,
   "CVD_CVD_MODE": "window",
@@ -150,6 +151,6 @@
   "CVD_SHOW_FUT_CVD": true,
   "CVD_SHOW_FUNDING": true,
   "CVD_LIVE_ENABLED": true,
-  "LIQ_HEATMAP_QUERY": "model=3",
+  "LIQ_HEATMAP_QUERY": "",
   "OB_HEATMAP_QUERY": ""
 }

@@ -1,6 +1,7 @@
 """Главное окно Volume Kit: оболочка, навигация и сервисы для инструментов."""
 
 import logging
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
@@ -23,10 +24,12 @@ from PySide6.QtWidgets import (
 )
 
 from app.core.config import ConfigService, get_config_service
+from app.core.http_client import close_all_http_sessions
 from app.core.paths import logo_path
 from app.core.proxy import get_proxy_manager
 from app.core.tools import AppEvents, BaseTool, CommandBus, ToolContext, ToolRegistry
 from app.services.market_data import shutdown_market_data_service
+from app.services.store.oi_store import close_oi_store
 from app.ui.log_bridge import QtLogBridge, install_qt_logging
 from app.ui.logs_panel import LogsPanel
 from app.ui.proxy_dialog import ProxyDialog
@@ -561,18 +564,57 @@ class MainWindow(QMainWindow):
         super().keyPressEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        # Единый жёсткий бюджет закрытия: всё ожидание потоков <= ~1.8 с.
+        deadline = time.monotonic() + 1.8
+        app_log = logging.getLogger()
         if self._proxy_unsubscribe is not None:
             with suppress(Exception):
                 self._proxy_unsubscribe()
             self._proxy_unsubscribe = None
-        logging.getLogger().removeHandler(self._log_handler)
-        if self._price_poller.isRunning():
+        app_log.removeHandler(self._log_handler)
+
+        # Немедленно останавливаем все QTimer в дереве окна (таймеры страниц,
+        # часы сессий, toast, flash цены и т.п.).
+        for timer in self.findChildren(QTimer):
+            with suppress(Exception):
+                timer.stop()
+        with suppress(Exception):
+            self._price_flash_timer.stop()
+        if hasattr(self, "_price_poller"):
             self._price_poller.stop()
-            # Ждём штатного завершения; сетевой вызов может зависнуть, поэтому есть жёсткий откат
-            if not self._price_poller.wait(2000):
-                self._price_poller.terminate()
-                self._price_poller.wait(500)
+
+        # 1) Просим все инструменты отменить воркеры/таймеры; первые же
+        #    shutdown закрывают активные HTTP-сессии, чтобы прервать сетевые вызовы.
         for tool in self._tools.values():
-            tool.shutdown()
-        shutdown_market_data_service()
+            remaining = max(0.05, deadline - time.monotonic())
+            try:
+                tool.shutdown(timeout=remaining)
+            except TypeError:
+                tool.shutdown()
+            except Exception:  # noqa: BLE001 - закрытие не должно падать
+                app_log.exception("Ошибка shutdown инструмента %s", tool.tool_id)
+        close_all_http_sessions()
+
+        # 2) Ожидание фонового опроса цены строго в остатке бюджета.
+        if self._price_poller.isRunning():
+            remaining_ms = max(50, int((deadline - time.monotonic()) * 1000))
+            if not self._price_poller.wait(remaining_ms):
+                app_log.warning(
+                    "SpotPricePoller не завершился за бюджет закрытия — принудительное завершение",
+                    extra={"tool": "MainWindow"},
+                )
+                with suppress(Exception):
+                    self._price_poller.terminate()
+                    self._price_poller.wait(150)
+        if hasattr(self, "_toast"):
+            with suppress(Exception):
+                self._toast._timer.stop()
+
+        # 3) Закрываем общие HTTP-пулы и SQLite-архив.
+        with suppress(Exception):
+            close_all_http_sessions()
+        with suppress(Exception):
+            shutdown_market_data_service()
+        with suppress(Exception):
+            close_oi_store()
         super().closeEvent(event)

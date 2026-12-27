@@ -96,7 +96,8 @@ TRAP_LEVEL_TAG_BUILD = "Набор"
 
 # Подписи элементов управления тулбара OI & Delta Regime.
 AUTO_PROFILE_LABEL = "Авто"
-HIDE_CLOSES_LABEL = "Скрыть закрытия (−)"
+WEAK_SPOT_LABEL = "Без Спота"
+HIDE_CLOSES_LABEL = "Без закрытий (−)"
 DEPTH_LABEL = "Глубина"
 
 # Режимы, которые относятся к «закрытиям» (скрываются фильтром OI_HIDE_CLOSES).

@@ -177,6 +177,26 @@ class OiStore:
     def path(self) -> Path:
         return self._path
 
+    def close(self) -> None:
+        """Завершает работу с файлом БД: делает WAL-checkpoint и закрывает соединение.
+
+        Каждая операция хранилища открывает собственное короткоживущее
+        соединение, поэтому здесь достаточно слить WAL в основной файл, чтобы
+        при выходе из приложения не оставалось «горячих» блокировок.
+        """
+        try:
+            conn = self._connect()
+        except Exception:  # noqa: BLE001 - закрытие не должно падать
+            log.debug("Не удалось открыть SQLite для checkpoint при закрытии", exc_info=True)
+            return
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            conn.commit()
+        except Exception:  # noqa: BLE001
+            log.debug("WAL-checkpoint OI-архива не выполнен", exc_info=True)
+        finally:
+            conn.close()
+
     # -------------------- СОЕДИНЕНИЕ / МИГРАЦИИ --------------------
 
     def _connect(self) -> sqlite3.Connection:
@@ -586,3 +606,13 @@ def get_oi_store(path: Path | str | None = None) -> OiStore:
             if _default_store is None:
                 _default_store = OiStore()
     return _default_store
+
+
+def close_oi_store() -> None:
+    """Закрывает процесс-синглтон SQLite-архива (вызывается при выходе из приложения)."""
+    global _default_store
+    with _default_lock:
+        store = _default_store
+        _default_store = None
+    if store is not None:
+        store.close()

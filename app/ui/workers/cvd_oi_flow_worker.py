@@ -1,6 +1,7 @@
 """Фоновый поток загрузки и расчёта CVD & OI Flow."""
 
 import logging
+import threading
 
 from PySide6.QtCore import QObject, QThread, Signal
 
@@ -35,29 +36,38 @@ class CvdOiFlowWorker(QThread):
         self._params = params
         self._mode = "live" if mode == "live" else "full"
         self._cached_raw = cached_raw
+        self._cancel_event = threading.Event()
 
     @property
     def mode(self) -> str:
         return self._mode
 
+    def cancel(self) -> None:
+        """Мягкая отмена: выставляет cancel_event и просит Qt-поток прерваться."""
+        self._cancel_event.set()
+        self.requestInterruption()
+
+    def _is_cancelled(self) -> bool:
+        return self._cancel_event.is_set() or self.isInterruptionRequested()
+
     def _stage(self, text: str) -> None:
-        if not self.isInterruptionRequested():
+        if not self._is_cancelled():
             self.stage_changed.emit(text)
 
     def run(self) -> None:
-        fetcher = DashboardFetcher(cancel_check=self.isInterruptionRequested)
+        fetcher = DashboardFetcher(cancel_check=self._is_cancelled)
         try:
             self._stage("Загрузка данных Binance / OI / funding...")
             if self._mode == "live" and self._cached_raw is not None:
                 raw = fetcher.fetch_live(self._cached_raw, self._params)
             else:
                 raw = fetcher.fetch_full(self._symbol, self._params)
-            if self.isInterruptionRequested():
+            if self._is_cancelled():
                 return
 
             self._stage("Расчёт CVD и OI...")
             bundle = build_dashboard_bundle(raw, self._params)
-            if self.isInterruptionRequested():
+            if self._is_cancelled():
                 return
             self.finished_ok.emit(self._mode, bundle, raw)
         except DashboardFetchCancelled:
@@ -73,7 +83,7 @@ class CvdOiFlowWorker(QThread):
                 exc,
                 extra={"tool": "CVD & OI Flow"},
             )
-            if not self.isInterruptionRequested():
+            if not self._is_cancelled():
                 self.failed.emit(self._mode, str(exc))
         finally:
             fetcher.close()

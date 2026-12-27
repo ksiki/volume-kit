@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QWidget
 
 from app.core.config import AppSettings
 from app.core.logging_setup import log_event
-from app.core.tools import BaseTool, ToolContext, register_tool
+from app.core.tools import BaseTool, ToolContext, register_tool, shutdown_worker
 from app.services.cvd_oi_flow.engine import build_dashboard_bundle
 from app.services.cvd_oi_flow.models import (
     DashboardBundle,
@@ -220,12 +220,13 @@ class CvdOiFlowTool(BaseTool):
 
     def _cleanup_worker(self, worker: CvdOiFlowWorker) -> None:
         is_current = self._worker is worker
-        if is_current:
-            self._worker = None
+        if not is_current:
+            # Воркер уже удалён при отмене/закрытии инструмента.
+            return
+        self._worker = None
         worker.deleteLater()
         if (
-            is_current
-            and not self._refresh_pending
+            not self._refresh_pending
             and self.is_widget_created
             and self.page.status_state == "loading"
         ):
@@ -466,7 +467,7 @@ class CvdOiFlowTool(BaseTool):
 
     # ==================== ЗАВЕРШЕНИЕ ====================
 
-    def shutdown(self) -> None:
+    def shutdown(self, timeout: float = 1.0) -> None:
         for unsubscribe in self._event_unsubscribers:
             try:
                 unsubscribe()
@@ -478,15 +479,10 @@ class CvdOiFlowTool(BaseTool):
         if self.is_widget_created:
             self.page.stop_timers()
             self.page.set_page_visible(False)
+        self._refresh_pending = False
         worker = self._worker
-        if worker is not None and worker.isRunning():
-            worker.requestInterruption()
-            if not worker.wait(2000):
-                log.warning(
-                    "CVD & OI Flow: воркер не завершился за 2 с — принудительное завершение",
-                    extra={"tool": "CVD & OI Flow"},
-                )
-                worker.terminate()
-                worker.wait(500)
         self._worker = None
+        shutdown_worker(worker, max(0.05, float(timeout)), label="CVD & OI Flow")
+        self._cache.clear()
+        super().shutdown(timeout)
 

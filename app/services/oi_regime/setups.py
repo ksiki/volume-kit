@@ -19,7 +19,10 @@
 * зона ловушки: формирование (включая **все** митигированные зоны) и ретест
   немитигированной зоны;
 * «М-бар +» от бара завершения зоны в двух направлениях (продолжение/разворот);
-* подтипы «М-бар +» (``flat`` / ``initiative`` / ``climax``) + срез по споту.
+* подтипы «М-бар +» (``flat`` / ``initiative`` / ``climax``) + осмысленный срез
+  по споту внутри зоны: ``· спот подтверждён`` (большинство баров зоны
+  подтверждают направление набора знаком спотовой дельты) и
+  ``· дивергенция спота`` (большинство баров зоны расходятся с направлением).
 """
 
 from __future__ import annotations
@@ -475,15 +478,56 @@ def _row_sort_key(row: SetupStatRow) -> tuple[Any, ...]:
         parts = row.key.split("_")
         subtype = parts[1] if len(parts) > 1 else ""
         mode = parts[2] if len(parts) > 2 else ""
-        slice_part = parts[3] if len(parts) > 3 else ""
+        slice_part = "_".join(parts[3:]) if len(parts) > 3 else ""
+        if slice_part == "":
+            slice_rank = 0
+        elif slice_part == "spot_confirmed":
+            slice_rank = 1
+        elif slice_part == "spot_divergent":
+            slice_rank = 2
+        else:
+            slice_rank = 3
         return (
             rank,
             _SUBTYPE_ORDER.index(subtype) if subtype in _SUBTYPE_ORDER else 9,
             0 if mode == "trend" else 1,
-            0 if slice_part == "" else (1 if slice_part == "spot" else 2),
+            slice_rank,
             row.key,
         )
     return (rank, _REGIME_KEY_ORDER.get(row.key, 50), 0, 0, row.key)
+
+
+def _spot_confirms_zone(
+    bar_list: list[CandleBar], zone: Any, side: str
+) -> bool | None:
+    """Подтверждает ли спот направление набора внутри зоны (большинство баров).
+
+    Возвращает ``True`` — спот подтверждён, ``False`` — дивергенция/слабый спот,
+    ``None`` — в зоне нет спотовых данных (срез не строится).
+    """
+    start = max(0, int(getattr(zone, "start_index", 0)))
+    end = min(len(bar_list) - 1, int(getattr(zone, "end_index", -1)))
+    if start > end:
+        return None
+    votes = 0
+    total = 0
+    for index in range(start, end + 1):
+        bar = bar_list[index]
+        value = bar.spot_delta
+        if value is None:
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if not np.isfinite(number) or number == 0.0:
+            continue
+        total += 1
+        if (side == "LONG" and number > 0) or (side == "SHORT" and number < 0):
+            votes += 1
+    if total == 0:
+        return None
+    return votes > total / 2.0
 
 
 def compute_setup_stats(
@@ -614,14 +658,19 @@ def compute_setup_stats(
                 label = f"{title} ({subtype}) · {mode_label}"
                 group = _get_group(groups, "multi_subtype", key, label, "MIXED")
                 group.setups.append((pos, side_dir, subtype))
-                if spot_any:
-                    has_spot = anchor.spot_delta is not None
-                    slice_part = "spot" if has_spot else "no_spot"
-                    slice_label = "со спотом" if has_spot else "без спота"
-                    skey = f"subtype_{subtype}_{mode}_{slice_part}"
-                    slabel = f"{label} · {slice_label}"
-                    sgroup = _get_group(groups, "multi_subtype", skey, slabel, "MIXED")
-                    sgroup.setups.append((pos, side_dir, subtype))
+                if not spot_any:
+                    continue
+                confirmed = _spot_confirms_zone(bar_list, zone, side_dir)
+                if confirmed is None:
+                    continue
+                slice_part = "spot_confirmed" if confirmed else "spot_divergent"
+                slice_label = (
+                    "спот подтверждён" if confirmed else "дивергенция спота"
+                )
+                skey = f"subtype_{subtype}_{mode}_{slice_part}"
+                slabel = f"{label} · {slice_label}"
+                sgroup = _get_group(groups, "multi_subtype", skey, slabel, "MIXED")
+                sgroup.setups.append((pos, side_dir, subtype))
 
     rows: list[SetupStatRow] = []
     entries: list[SetupEntry] = []

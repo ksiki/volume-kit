@@ -68,7 +68,8 @@ class DashboardFetcher:
         if not tasks:
             return results, errors
         workers = max(1, min(len(tasks), 6))
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="cvd-flow") as pool:
+        pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="cvd-flow")
+        try:
             futures = {pool.submit(task): name for name, task in tasks.items()}
             for future, name in futures.items():
                 try:
@@ -77,6 +78,9 @@ class DashboardFetcher:
                     raise
                 except Exception as exc:  # noqa: BLE001 - необязательный источник
                     errors[name] = exc
+        finally:
+            # При отмене/выходе не ждём зависшие сетевые потоки.
+            pool.shutdown(wait=False, cancel_futures=True)
         return results, errors
 
     @staticmethod

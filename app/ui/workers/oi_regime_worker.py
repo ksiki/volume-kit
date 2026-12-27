@@ -1,6 +1,7 @@
 """Фоновый поток загрузки и расчёта OI & Delta Regime."""
 
 import logging
+import threading
 
 from PySide6.QtCore import QObject, QThread, Signal
 
@@ -46,13 +47,22 @@ class OIRegimeWorker(QThread):
         self._params = params
         self._mode = "live" if mode == "live" else "full"
         self._cached_raw = cached_raw
+        self._cancel_event = threading.Event()
 
     @property
     def mode(self) -> str:
         return self._mode
 
+    def cancel(self) -> None:
+        """Мягкая отмена: выставляет cancel_event и просит Qt-поток прерваться."""
+        self._cancel_event.set()
+        self.requestInterruption()
+
+    def _is_cancelled(self) -> bool:
+        return self._cancel_event.is_set() or self.isInterruptionRequested()
+
     def _stage(self, text: str) -> None:
-        if not self.isInterruptionRequested():
+        if not self._is_cancelled():
             self.stage_changed.emit(text)
 
     def _store(self):
@@ -64,7 +74,7 @@ class OIRegimeWorker(QThread):
             return None
 
     def run(self) -> None:
-        fetcher = OIRegimeFetcher(cancel_check=self.isInterruptionRequested)
+        fetcher = OIRegimeFetcher(cancel_check=self._is_cancelled)
         try:
             self._stage("Загрузка данных бирж...")
             store = self._store()
@@ -82,13 +92,13 @@ class OIRegimeWorker(QThread):
                 raw = fetcher.fetch_full(
                     self._symbol, self._params, self._stage, backfill_depth=backfill
                 )
-            if self.isInterruptionRequested():
+            if self._is_cancelled():
                 return
 
             if store is None:
                 self._stage("Расчёт матрицы аномалий...")
                 bundle = build_bundle(raw, self._params, self._symbol)
-                if self.isInterruptionRequested():
+                if self._is_cancelled():
                     return
                 self.finished_ok.emit(self._mode, bundle, raw)
                 return
@@ -152,7 +162,7 @@ class OIRegimeWorker(QThread):
                 "hit" if cache_hit else "miss",
                 extra={"tool": "OI Regime"},
             )
-            if self.isInterruptionRequested():
+            if self._is_cancelled():
                 return
             self.finished_ok.emit(self._mode, bundle, raw)
         except RegimeFetchCancelled:
@@ -163,7 +173,7 @@ class OIRegimeWorker(QThread):
                 "Ошибка OI Regime (%s): %s", self._mode, exc,
                 extra={"tool": "OI Regime"},
             )
-            if not self.isInterruptionRequested():
+            if not self._is_cancelled():
                 self.failed.emit(self._mode, str(exc))
         finally:
             fetcher.close()

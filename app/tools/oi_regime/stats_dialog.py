@@ -4,9 +4,9 @@
 активными фильтрами, вкладки «Режимы», «Зона Ловушки», «М-бар +», «Подтипы»
 и экспорт детальной таблицы всех сетапов с исходами в CSV (UTF-8-sig).
 
-Колонки: ``N`` (подсветка/⚠ при N < 25), ``MFE% / MAE% / Close%`` по
-горизонтам ``OI_OUTCOME_HORIZONS`` и для сетапов ``WR 1.5R``, ``Exp 1.5R``,
-``WR 2.0R``, ``Exp 2.0R``.
+Колонки: ``N`` (подсветка/⚠ при N < 25), ``MFE 3б / MAE 6б / Close 12б`` по
+горизонтам ``OI_OUTCOME_HORIZONS`` (горизонт указан в барах) и для сетапов
+``WR 1.5R``, ``Exp 1.5R``, ``WR 2.0R``, ``Exp 2.0R``.
 """
 
 from __future__ import annotations
@@ -195,9 +195,10 @@ class OutcomeStatsDialog(QDialog):
         root.addLayout(header_row)
 
         self._hint = QLabel(
-            "MFE/MAE/Close — медианы по закрытым барам строго с OI (MFE ≥ 0, MAE ≤ 0). "
+            "MFE/MAE/Close — медианы по закрытым барам строго с OI (MFE ≥ 0, MAE ≤ 0); "
+            "заголовок 3б/6б/12б — горизонт в барах. "
             "WR = Hit TP% (доля TP среди всех оценённых сделок), Exp = Expectancy (R) = "
-            "p_tp·RR − p_sl·1 + p_open·mean_open_r; на одной свече SL приоритетнее TP. "
+            "p_tp·RR − p_sl·1 + p_open·mean_open_r (1R = ATR14); на одной свече SL приоритетнее TP. "
             "⚠ — мало данных (N < 25)."
         )
         self._hint.setObjectName("SettingsHint")
@@ -254,7 +255,7 @@ class OutcomeStatsDialog(QDialog):
         headers = ["Сетап", "N"]
         for horizon in clean:
             headers.extend(
-                [f"MFE {horizon}%", f"MAE {horizon}%", f"Close {horizon}%"]
+                [f"MFE {horizon}б", f"MAE {horizon}б", f"Close {horizon}б"]
             )
         headers.extend(["WR 1.5R", "Exp 1.5R", "WR 2.0R", "Exp 2.0R"])
         for table in self._tables.values():
@@ -269,9 +270,9 @@ class OutcomeStatsDialog(QDialog):
         }
         col = 2
         for horizon in self._horizons:
-            tips[col] = f"Медиана MFE% через {horizon} закрытых свечей (всегда ≥ 0)"
-            tips[col + 1] = f"Медиана MAE% через {horizon} закрытых свечей (всегда ≤ 0)"
-            tips[col + 2] = f"Медиана Close% через {horizon} закрытых свечей"
+            tips[col] = f"Медиана MFE% через {horizon} закрытых баров (всегда ≥ 0)"
+            tips[col + 1] = f"Медиана MAE% через {horizon} закрытых баров (всегда ≤ 0)"
+            tips[col + 2] = f"Медиана Close% через {horizon} закрытых баров"
             col += 3
         tips[col] = "WR 1.5R = Hit TP%: доля TP среди всех оценённых сделок (n)"
         tips[col + 1] = "Exp 1.5R = p_tp·1.5 − p_sl·1.0 + p_open·mean_open_r"

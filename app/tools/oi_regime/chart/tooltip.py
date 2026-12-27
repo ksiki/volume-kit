@@ -263,13 +263,45 @@ def _spot_and_context_rows(chart, bar) -> list[str]:
     return rows
 
 
+def _tooltip_cache_key(chart, index: int, zone: MultiBarZone | None) -> tuple:
+    zone_key = (
+        (zone.regime_key, zone.start_index, zone.end_index, zone.subtype)
+        if zone is not None
+        else None
+    )
+    return (
+        int(index),
+        getattr(chart, "_data_version", 0),
+        zone_key,
+        chart._show_multi_bar,
+        chart._show_spot_z,
+        chart._spot_track_available,
+    )
+
+
 def update_tooltip(chart) -> None:
-    """Пересобирает и показывает HTML-тултип для текущего hover-бара."""
+    """Пересобирает и показывает HTML-тултип для текущего hover-бара.
+
+    HTML не пересобирается, если индекс свечи и активная hover-зона не
+    изменились с прошлого вызова (движение мыши внутри того же бара).
+    """
     index = chart._hover_index
     if index is None or not (0 <= index < len(chart._bars)):
         chart._tooltip.hide()
+        chart._tooltip_key = None
         return
     bar = chart._bars[index]
+    zone = chart._hover_zone
+    if zone is None:
+        zone = chart._zone_for_index(index)
+    key = _tooltip_cache_key(chart, index, zone)
+    if key == getattr(chart, "_tooltip_key", None):
+        position_tooltip(chart)
+        if not chart._tooltip.isVisible():
+            chart._tooltip.show()
+            chart._tooltip.raise_()
+        return
+    chart._tooltip_key = key
     chart._tooltip_label.setMaximumWidth(max(220, min(340, chart.width() - 40)))
     chart._tooltip_label.setText(tooltip_html(chart, bar))
     chart._tooltip.adjustSize()

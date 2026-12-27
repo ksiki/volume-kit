@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QWidget
 
 from app.core.config import AppSettings
 from app.core.logging_setup import log_event
-from app.core.tools import BaseTool, ToolContext, register_tool
+from app.core.tools import BaseTool, ToolContext, register_tool, shutdown_worker
 from app.services.oi_regime.engine import build_bundle
 from app.services.oi_regime.fetcher import RawRegimeData
 from app.services.oi_regime.models import RegimeBundle, RegimeParams
@@ -189,15 +189,7 @@ class OIRegimeTool(BaseTool):
             return
         self._worker = None
         self._refresh_pending = False
-        if worker.isRunning():
-            worker.requestInterruption()
-            if not worker.wait(1500):
-                log.warning(
-                    "OI Regime: старый воркер не завершился за 1.5 с — принудительная отмена",
-                    extra={"tool": "OI Regime"},
-                )
-                worker.terminate()
-                worker.wait(300)
+        shutdown_worker(worker, 1.0, label="OI Regime")
 
     def _is_current_worker(self, worker: OIRegimeWorker | None) -> bool:
         return worker is not None and worker is self._worker
@@ -295,10 +287,12 @@ class OIRegimeTool(BaseTool):
 
     def _cleanup_worker(self, worker: OIRegimeWorker) -> None:
         is_current = self._worker is worker
-        if is_current:
-            self._worker = None
+        if not is_current:
+            # Старый/отменённый воркер уже удалён в _cancel_active_worker/shutdown.
+            return
+        self._worker = None
         worker.deleteLater()
-        if is_current and not self._refresh_pending and self.is_widget_created:
+        if not self._refresh_pending and self.is_widget_created:
             # Страховка: статус не должен «залипнуть» в loading после завершения запроса.
             if self.page.status_state == "loading":
                 self.page.set_status_text("Обновление не завершилось", "warn")
@@ -607,7 +601,7 @@ class OIRegimeTool(BaseTool):
 
     # ==================== ЗАВЕРШЕНИЕ ====================
 
-    def shutdown(self) -> None:
+    def shutdown(self, timeout: float = 1.0) -> None:
         for unsubscribe in self._event_unsubscribers:
             try:
                 unsubscribe()
@@ -616,17 +610,12 @@ class OIRegimeTool(BaseTool):
         self._event_unsubscribers.clear()
         if self._live_timer is not None:
             self._live_timer.stop()
+        if self.is_widget_created:
+            self.page.stop_timers()
+        self._refresh_pending = False
         worker = self._worker
-        if worker is not None and worker.isRunning():
-            worker.requestInterruption()
-            if not worker.wait(2000):
-                # Крайний случай: HTTP-сессия уже закрывается в finally воркера,
-                # но если поток всё ещё висит на сетевом таймауте — аварийно завершаем.
-                log.warning(
-                    "OI Regime: воркер не завершился за 2 с — принудительное завершение",
-                    extra={"tool": "OI Regime"},
-                )
-                worker.terminate()
-                worker.wait(500)
         self._worker = None
+        shutdown_worker(worker, max(0.05, float(timeout)), label="OI Regime")
+        self._cache.clear()
+        super().shutdown(timeout)
 

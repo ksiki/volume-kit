@@ -7,6 +7,7 @@ from app.core.tools.base import (
     LogCallback,
     ToolContext,
     ToolHost,
+    shutdown_worker,
 )
 from app.core.tools.registry import ToolRegistry, get_default_registry, register_tool
 
@@ -20,4 +21,5 @@ __all__ = [
     "ToolRegistry",
     "get_default_registry",
     "register_tool",
+    "shutdown_worker",
 ]

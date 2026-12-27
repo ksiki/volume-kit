@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 
 import requests
 from requests.exceptions import (
@@ -24,6 +25,37 @@ from app.core.proxy import ProxyEntry, get_proxy_manager, mask_credentials
 log = logging.getLogger(__name__)
 
 _FALLBACK_ERRORS = (ProxyError, ConnectTimeout, RequestsConnectionError, SSLError)
+
+# Реестр живых HTTP-сессий: позволяет принудительно закрыть их при выходе,
+# чтобы зависший сетевой запрос прервался сразу, не дожидаясь таймаута.
+_active_sessions: set["ProxyAwareSession"] = set()
+_active_sessions_lock = threading.Lock()
+
+
+def _register_session(session: "ProxyAwareSession") -> None:
+    with _active_sessions_lock:
+        _active_sessions.add(session)
+
+
+def _unregister_session(session: "ProxyAwareSession") -> None:
+    with _active_sessions_lock:
+        _active_sessions.discard(session)
+
+
+def close_all_http_sessions() -> int:
+    """Принудительно закрывает все созданные HTTP-сессии (для shutdown).
+
+    Возвращает количество закрытых сессий. Безопасно вызывать из любого потока.
+    """
+    with _active_sessions_lock:
+        sessions = list(_active_sessions)
+        _active_sessions.clear()
+    for session in sessions:
+        try:
+            session.close()
+        except Exception:  # noqa: BLE001 - закрытие не должно падать
+            log.debug("Не удалось закрыть HTTP-сессию при shutdown", exc_info=True)
+    return len(sessions)
 
 
 class ProxyNotConfiguredError(ProxyError):
@@ -51,10 +83,17 @@ class ProxyAwareSession(requests.Session):
     def __init__(self, proxy_override: ProxyEntry | None = None) -> None:
         super().__init__()
         self._proxy_override = proxy_override
+        self._closed = False
         # Приложение само решает, идти через прокси или напрямую.
         # trust_env меняется на каждом запросе (см. request).
         self.trust_env = False
         self.headers.setdefault("User-Agent", "VolumeKit/1.0")
+        _register_session(self)
+
+    @property
+    def closed(self) -> bool:
+        """True, если сессия была закрыта (обычно принудительно при shutdown)."""
+        return bool(self._closed)
 
     def _proxies_for(self, entry: ProxyEntry) -> dict[str, str]:
         manager = get_proxy_manager()
@@ -74,6 +113,8 @@ class ProxyAwareSession(requests.Session):
         return super().request(method, url, **kwargs)
 
     def request(self, method: str, url: str, **kwargs) -> requests.Response:  # type: ignore[override]
+        if self._closed:
+            raise requests.RequestException("HTTP-сессия закрыта")
         try:
             return self._request_with_proxy(method, url, **kwargs)
         except requests.RequestException as exc:
@@ -133,10 +174,12 @@ class ProxyAwareSession(requests.Session):
             )
 
     def close(self) -> None:
+        self._closed = True
         try:
             super().close()
         finally:
             self._proxy_override = None
+            _unregister_session(self)
 
 
 def create_http_session(proxy_override: ProxyEntry | None = None) -> ProxyAwareSession:

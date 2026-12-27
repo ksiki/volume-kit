@@ -77,6 +77,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "OI_HIDE_WEAK_NO_SPOT": True,
     "OI_HIDE_CLOSES": False,
     "OI_SHOW_Z_SUBPLOT": True,
+    # Показывать ли правую ленту аномалий (при скрытии график растягивается на всю ширину)
+    "OI_SHOW_FEED": True,
     "OI_LIVE_ENABLED": True,
     # Авто-профили ТФ: окно Z-score и пресет порогов подставляются под таймфрейм.
     # Ручные правки Окна/Порогов сохраняются как override только для текущего ТФ.
@@ -409,6 +411,7 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
         "OI_HIDE_WEAK_NO_SPOT": bool(merged["OI_HIDE_WEAK_NO_SPOT"]),
         "OI_HIDE_CLOSES": bool(merged["OI_HIDE_CLOSES"]),
         "OI_SHOW_Z_SUBPLOT": bool(merged["OI_SHOW_Z_SUBPLOT"]),
+        "OI_SHOW_FEED": bool(merged["OI_SHOW_FEED"]),
         "OI_LIVE_ENABLED": bool(merged["OI_LIVE_ENABLED"]),
         "OI_TF_AUTO_PROFILE": bool(merged["OI_TF_AUTO_PROFILE"]),
         "OI_TF_PROFILES": {
@@ -512,6 +515,7 @@ class AppSettings:
     oi_hide_weak_no_spot: bool
     oi_hide_closes: bool
     oi_show_z_subplot: bool
+    oi_show_feed: bool
     oi_live_enabled: bool
     oi_tf_auto_profile: bool
     oi_tf_profiles: dict[str, TfProfile]
@@ -598,6 +602,7 @@ class AppSettings:
             oi_hide_weak_no_spot=bool(merged["OI_HIDE_WEAK_NO_SPOT"]),
             oi_hide_closes=bool(merged["OI_HIDE_CLOSES"]),
             oi_show_z_subplot=bool(merged["OI_SHOW_Z_SUBPLOT"]),
+            oi_show_feed=bool(merged["OI_SHOW_FEED"]),
             oi_live_enabled=bool(merged["OI_LIVE_ENABLED"]),
             oi_tf_auto_profile=bool(merged["OI_TF_AUTO_PROFILE"]),
             oi_tf_profiles=_parse_tf_profiles(merged["OI_TF_PROFILES"]),

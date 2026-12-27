@@ -8,9 +8,17 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
+from PySide6.QtCore import QLineF, QPointF, QRectF, Qt
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QImage,
+    QPainter,
+    QPen,
+)
 
+from app.tools.oi_regime.chart import lod
 from app.tools.oi_regime.labels import (
     REGIME_SHORT,
     TRAP_LEVEL_TAG_ABSORPTION,
@@ -89,17 +97,20 @@ def draw_price_grid(
     step = chart._nice_step(high - low, 6)
     start = math.floor(low / step) * step
     painter.setFont(QFont(FONT_FAMILY_MONO, 8))
+    grid_pen = QPen(QColor(PALETTE["border"]), 1, Qt.PenStyle.SolidLine)
+    label_color = QColor(PALETTE["text_muted"])
+    label_w = max(62.0, chart.width() - rect.right() - 8.0)
     value = start
     while value <= high + step * 0.5:
         if low <= value <= high:
             y = chart._price_to_y(value, rect, low, high)
-            painter.setPen(QPen(QColor(PALETTE["border"]), 1, Qt.PenStyle.SolidLine))
+            painter.setPen(grid_pen)
             painter.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y))
-            painter.setPen(QColor(PALETTE["text_muted"]))
+            painter.setPen(label_color)
             text = _fmt_price(value, step)
             label_y = max(2.0, min(y - 8.0, chart.height() - 18.0))
             painter.drawText(
-                QRectF(rect.right() + 6, label_y, 62, 16),
+                QRectF(rect.right() + 6, label_y, label_w, 16),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                 text,
             )
@@ -179,6 +190,131 @@ def draw_oi_unavailable_zone(
 # ==================== ФОН АНОМАЛИЙ ====================
 
 
+def _premultiplied_rgba(color: QColor) -> int:
+    alpha = int(color.alpha())
+    if alpha <= 0:
+        return 0
+    if alpha >= 255:
+        return (255 << 24) | (int(color.red()) << 16) | (int(color.green()) << 8) | int(color.blue())
+    red = (int(color.red()) * alpha + 127) // 255
+    green = (int(color.green()) * alpha + 127) // 255
+    blue = (int(color.blue()) * alpha + 127) // 255
+    return (alpha << 24) | (red << 16) | (green << 8) | blue
+
+
+def _draw_anomaly_bands_lod(
+    chart,
+    painter: QPainter,
+    price_rect: QRectF,
+    z_rect: QRectF | None,
+    first: int,
+    last: int,
+    low: float,
+    high: float,
+    mode: str,
+    threshold: float,
+    slot: float,
+    view_start: float,
+) -> None:
+    """Плотный режим: полосы кодируются в 1-пиксельный растр и растягиваются."""
+    bars = chart._bars
+    visible_count = last - first + 1
+    bin_width = lod.lod_bin_width(visible_count, price_rect.width())
+    columns = max(1, int(math.ceil(price_rect.width() / bin_width)))
+    strip_price = QImage(columns, 1, QImage.Format.Format_ARGB32_Premultiplied)
+    strip_price.fill(0)
+    strip_z: QImage | None = None
+    if z_rect is not None:
+        strip_z = QImage(columns, 1, QImage.Format.Format_ARGB32_Premultiplied)
+        strip_z.fill(0)
+    series = getattr(chart, "_lod_series", None)
+    mask = chart._lod_marked_mask() if series else None
+    strength_series = series.get("strength") if series else None
+    price_top = price_rect.top()
+    price_h = price_rect.height()
+    price_bottom = price_rect.bottom()
+    price_scale = price_h / (high - low) if high > low else 0.0
+    absorption_rects: list[QRectF] = []
+    absorption_ticks: list[QRectF] = []
+    live_rects: list[QRectF] = []
+    is_marked = chart._is_bar_marked
+
+    for column, i0, i1 in lod.column_ranges(
+        first, last, price_rect.width(), view_start, slot, bin_width
+    ):
+        best_index: int | None = None
+        best_strength = -1.0
+        if mask is not None and strength_series is not None:
+            for index in range(i0, i1 + 1):
+                if not mask[index]:
+                    continue
+                value = strength_series[index]
+                if value > best_strength:
+                    best_strength = value
+                    best_index = index
+        else:
+            for index in range(i0, i1 + 1):
+                bar = bars[index]
+                if not is_marked(bar):
+                    continue
+                value = max(abs(bar.z_doi or 0.0), abs(bar.z_fut_delta or 0.0))
+                if value > best_strength:
+                    best_strength = value
+                    best_index = index
+        if best_index is None:
+            continue
+        bar = bars[best_index]
+        alpha = anomaly_band_alpha(best_strength, threshold, mode)
+        if alpha <= 0:
+            continue
+        color = QColor(bar.color or PALETTE["accent"])
+        color.setAlpha(alpha)
+        strip_price.setPixel(column, 0, _premultiplied_rgba(color))
+        if strip_z is not None:
+            z_color = QColor(bar.color or PALETTE["accent"])
+            z_color.setAlpha(max(8, int(round(alpha * 0.35))))
+            strip_z.setPixel(column, 0, _premultiplied_rgba(z_color))
+        band = QRectF(
+            price_rect.left() + column * bin_width, price_top, bin_width, price_h
+        )
+        if bar.is_absorption:
+            absorption_rects.append(band)
+            price_ref = bar.high if bar.absorption_side == "LONG_TRAP" else bar.low
+            y_ref = price_bottom - (price_ref - low) * price_scale
+            absorption_ticks.append(QRectF(band.left(), y_ref - 1.5, bin_width, 3.0))
+        if bar.is_live:
+            live_rects.append(band)
+
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+    target_w = columns * bin_width
+    painter.setClipRect(price_rect)
+    painter.drawImage(
+        QRectF(price_rect.left(), price_top, target_w, price_h), strip_price
+    )
+    if strip_z is not None and z_rect is not None:
+        painter.setClipRect(z_rect)
+        painter.drawImage(
+            QRectF(z_rect.left(), z_rect.top(), target_w, z_rect.height()), strip_z
+        )
+    painter.restore()
+
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+    # В плотном LOD-режиме вместо дорогой пунктирной рамки на весь столбец
+    # оставляем компактную засечку у экстремума поглощения.
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(ABSORPTION_COLOR))
+    if absorption_ticks:
+        painter.drawRects(absorption_ticks)
+    if live_rects:
+        painter.setPen(QPen(QColor(PALETTE["text"]), 1.2, Qt.PenStyle.DashLine))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRects(live_rects)
+    painter.restore()
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+
+
 def draw_anomaly_bands(
     chart,
     painter: QPainter,
@@ -193,50 +329,111 @@ def draw_anomaly_bands(
     mode = str(getattr(chart, "_anomaly_bg", "medium") or "medium")
     if ANOMALY_BG_SCALE.get(mode, 1.0) <= 0.0:
         return
+    bars = chart._bars
+    is_marked = chart._is_bar_marked
     slot = chart._slot_width(price_rect)
     threshold = max(0.5, float(chart._threshold_oi))
+    view_start, _ = chart._view_start_end()
+
+    visible_count = last - first + 1
+    use_lod = lod.should_use_lod(visible_count, price_rect.width())
+    if use_lod:
+        _draw_anomaly_bands_lod(
+            chart,
+            painter,
+            price_rect,
+            z_rect,
+            first,
+            last,
+            low,
+            high,
+            mode,
+            threshold,
+            slot,
+            view_start,
+        )
+        return
+    width = max(2.0, slot * 0.82)
+    band_width = width
+    # Обычный масштаб: полосы батчатся по (цвет, квантованная прозрачность).
+    selected: list[tuple[float, object]] = []
     for index in range(first, last + 1):
-        bar = chart._bars[index]
-        if not chart._is_bar_marked(bar):
-            continue
+        bar = bars[index]
+        if is_marked(bar):
+            selected.append((chart._x_for_index(index, price_rect), bar))
+
+    # Батчинг: прямоугольники группируются по (цвет, квантованная прозрачность).
+    quant = 12
+    price_rects: dict[tuple[str, int], list[QRectF]] = {}
+    z_rects: dict[tuple[str, int], list[QRectF]] = {}
+    absorption_rects: list[QRectF] = []
+    absorption_ticks: list[QRectF] = []
+    live_rects: list[QRectF] = []
+    price_top = price_rect.top()
+    price_h = price_rect.height()
+    z_top = z_rect.top() if z_rect is not None else 0.0
+    z_h = z_rect.height() if z_rect is not None else 0.0
+    price_scale = price_h / (high - low) if high > low else 0.0
+    price_bottom = price_rect.bottom()
+
+    for x, bar in selected:
         strength = max(abs(bar.z_doi or 0.0), abs(bar.z_fut_delta or 0.0))
         alpha = anomaly_band_alpha(strength, threshold, mode)
         if alpha <= 0:
             continue
-        x = chart._x_for_index(index, price_rect)
-        width = max(2.0, slot * 0.82)
-        color = QColor(bar.color or PALETTE["accent"])
-        color.setAlpha(alpha)
-        band = QRectF(x - width / 2, price_rect.top(), width, price_rect.height())
-        painter.fillRect(band, color)
+        key_color = bar.color or PALETTE["accent"]
+        q_alpha = max(1, int(round(alpha / quant))) * quant
+        band = QRectF(x - band_width / 2.0, price_top, band_width, price_h)
+        price_rects.setdefault((key_color, q_alpha), []).append(band)
+
+        if z_rect is not None:
+            z_alpha = max(8, int(round(alpha * 0.35)))
+            qz = max(8, int(round(z_alpha / quant))) * quant
+            z_rects.setdefault((key_color, qz), []).append(
+                QRectF(x - band_width / 2.0, z_top, band_width, z_h)
+            )
 
         if bar.is_absorption:
-            # Аккуратная засечка у свечи + тонкий пунктир вместо жирной рамки.
-            pen_color = QColor(ABSORPTION_COLOR)
-            pen_color.setAlpha(200)
-            painter.setPen(QPen(pen_color, 1, Qt.PenStyle.DotLine))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRect(band)
-            y_ref = (
-                chart._price_to_y(bar.high, price_rect, low, high)
-                if bar.absorption_side == "LONG_TRAP"
-                else chart._price_to_y(bar.low, price_rect, low, high)
-            )
-            painter.fillRect(
-                QRectF(x - width / 2, y_ref - 1.5, width, 3.0),
-                QColor(ABSORPTION_COLOR),
+            absorption_rects.append(band)
+            price_ref = bar.high if bar.absorption_side == "LONG_TRAP" else bar.low
+            y_ref = price_bottom - (price_ref - low) * price_scale
+            absorption_ticks.append(
+                QRectF(x - band_width / 2.0, y_ref - 1.5, band_width, 3.0)
             )
         if bar.is_live:
-            pen = QPen(QColor(PALETTE["text"]), 1.2, Qt.PenStyle.DashLine)
-            painter.setPen(pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRect(band)
-        if z_rect is not None:
-            z_color = QColor(bar.color or PALETTE["accent"])
-            z_color.setAlpha(max(8, int(round(alpha * 0.35))))
-            painter.fillRect(
-                QRectF(x - width / 2, z_rect.top(), width, z_rect.height()), z_color
-            )
+            live_rects.append(band)
+
+    # Полосы строго вертикальные: без Antialiasing рисуются заметно быстрее.
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+    painter.setPen(Qt.PenStyle.NoPen)
+    for (color_key, alpha), rects in price_rects.items():
+        color = QColor(color_key)
+        color.setAlpha(min(255, alpha))
+        painter.setBrush(color)
+        painter.drawRects(rects)
+    for (color_key, alpha), rects in z_rects.items():
+        color = QColor(color_key)
+        color.setAlpha(min(255, alpha))
+        painter.setBrush(color)
+        painter.drawRects(rects)
+    absorption_pen_color = QColor(ABSORPTION_COLOR)
+    absorption_pen_color.setAlpha(200)
+    absorption_pen = QPen(absorption_pen_color, 1, Qt.PenStyle.DotLine)
+    painter.setPen(absorption_pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    if absorption_rects:
+        painter.drawRects(absorption_rects)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(ABSORPTION_COLOR))
+    if absorption_ticks:
+        painter.drawRects(absorption_ticks)
+    if live_rects:
+        painter.setPen(QPen(QColor(PALETTE["text"]), 1.2, Qt.PenStyle.DashLine))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRects(live_rects)
+    painter.restore()
+    painter.setBrush(Qt.BrushStyle.NoBrush)
 
 
 # ==================== УРОВНИ ЛОВУШЕК ====================
@@ -317,13 +514,163 @@ def draw_trap_levels(
         tag_color.setAlpha(255 if is_absorption else 205)
         painter.setPen(tag_color)
         painter.drawText(
-            QRectF(rect.right() + 6, label_y - 7, max(62.0, text_w + 4), 14),
+            QRectF(
+                rect.right() + 6,
+                label_y - 7,
+                max(max(62.0, text_w + 4), chart.width() - rect.right() - 8),
+                14,
+            ),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             tag,
         )
 
 
 # ==================== СВЕЧИ И LIVE-ТЕГ ЦЕНЫ ====================
+
+
+def _draw_candles_batched(
+    chart,
+    painter: QPainter,
+    rect: QRectF,
+    first: int,
+    last: int,
+    low: float,
+    high: float,
+    slot: float,
+    body_w: float,
+    *,
+    use_lod: bool,
+) -> None:
+    """Рисует свечи батчами: LOD-свечи через ``drawRects``, обычные — линиями."""
+    bars = chart._bars
+    up_color = QColor(PALETTE["ok"])
+    down_color = QColor(PALETTE["err"])
+
+    if use_lod:
+        view_start, _ = chart._view_start_end()
+        visible_count = last - first + 1
+        bin_width = lod.lod_bin_width(visible_count, rect.width())
+        np_series = getattr(chart, "_lod_np", None)
+        series = getattr(chart, "_lod_series", None)
+        if np_series:
+            buckets = lod.bucket_candles_np(
+                np_series["open"],
+                np_series["high"],
+                np_series["low"],
+                np_series["close"],
+                first,
+                last,
+                rect.left(),
+                rect.width(),
+                view_start,
+                slot,
+                bin_width,
+            )
+        elif series:
+            buckets = lod.bucket_candles_series(
+                series["open"],
+                series["high"],
+                series["low"],
+                series["close"],
+                first,
+                last,
+                rect.left(),
+                rect.width(),
+                view_start,
+                slot,
+                bin_width,
+            )
+        else:
+            buckets = lod.bucket_candles(
+                bars,
+                first,
+                last,
+                rect.left(),
+                rect.width(),
+                view_start,
+                slot,
+                bin_width,
+            )
+        bottom = rect.bottom()
+        price_span = high - low
+        scale = rect.height() / price_span if price_span > 0 else 0.0
+        up_rects: list[QRectF] = []
+        down_rects: list[QRectF] = []
+        for bucket in buckets:
+            x = bucket.x
+            y_high = bottom - (bucket.high - low) * scale
+            y_low = bottom - (bucket.low - low) * scale
+            y_open = bottom - (bucket.open - low) * scale
+            y_close = bottom - (bucket.close - low) * scale
+            top = y_open if y_open < y_close else y_close
+            height = abs(y_close - y_open)
+            if height < 1.0:
+                height = 1.0
+            wick_top = y_high if y_high < y_low else y_low
+            wick_h = abs(y_low - y_high)
+            if wick_h < 1.0:
+                wick_h = 1.0
+            bw = slot * bucket.count * 0.62
+            bw = 1.0 if bw < 1.0 else (3.0 if bw > 3.0 else bw)
+            target = up_rects if bucket.up else down_rects
+            target.append(QRectF(x - 0.5, wick_top, 1.0, wick_h))
+            target.append(QRectF(x - bw / 2.0, top, bw, height))
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        painter.setPen(Qt.PenStyle.NoPen)
+        if up_rects:
+            painter.setBrush(up_color)
+            painter.drawRects(up_rects)
+        if down_rects:
+            painter.setBrush(down_color)
+            painter.drawRects(down_rects)
+        painter.restore()
+        return
+
+    up_wick: list[QLineF] = []
+    down_wick: list[QLineF] = []
+    up_bodies: list[QRectF] = []
+    down_bodies: list[QRectF] = []
+    price_to_y = chart._price_to_y
+    for index in range(first, last + 1):
+        bar = bars[index]
+        x = chart._x_for_index(index, rect)
+        y_open = price_to_y(bar.open, rect, low, high)
+        y_close = price_to_y(bar.close, rect, low, high)
+        y_high = price_to_y(bar.high, rect, low, high)
+        y_low = price_to_y(bar.low, rect, low, high)
+        top = min(y_open, y_close)
+        height = max(1.0, abs(y_close - y_open))
+        body = QRectF(x - body_w / 2.0, top, body_w, height)
+        if bar.close >= bar.open:
+            up_wick.append(QLineF(x, y_high, x, y_low))
+            up_bodies.append(body)
+        else:
+            down_wick.append(QLineF(x, y_high, x, y_low))
+            down_bodies.append(body)
+    up_brush = QColor(up_color)
+    up_brush.setAlpha(230)
+    down_brush = QColor(down_color)
+    down_brush.setAlpha(230)
+    up_pen = QPen(up_color, 1)
+    down_pen = QPen(down_color, 1)
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+    if up_wick:
+        painter.setPen(up_pen)
+        painter.drawLines(up_wick)
+    if down_wick:
+        painter.setPen(down_pen)
+        painter.drawLines(down_wick)
+    if up_bodies:
+        painter.setPen(up_pen)
+        painter.setBrush(up_brush)
+        painter.drawRects(up_bodies)
+    if down_bodies:
+        painter.setPen(down_pen)
+        painter.setBrush(down_brush)
+        painter.drawRects(down_bodies)
+    painter.restore()
 
 
 def draw_candles(
@@ -338,27 +685,20 @@ def draw_candles(
 ) -> None:
     slot = chart._slot_width(rect)
     body_w = max(1.0, min(12.0, slot * 0.62))
-    for index in range(first, last + 1):
-        bar = chart._bars[index]
-        x = chart._x_for_index(index, rect)
-        y_open = chart._price_to_y(bar.open, rect, low, high)
-        y_close = chart._price_to_y(bar.close, rect, low, high)
-        y_high = chart._price_to_y(bar.high, rect, low, high)
-        y_low = chart._price_to_y(bar.low, rect, low, high)
-        up = bar.close >= bar.open
-        color = QColor(PALETTE["ok"] if up else PALETTE["err"])
-
-        painter.setPen(QPen(color, 1))
-        painter.drawLine(QPointF(x, y_high), QPointF(x, y_low))
-
-        top = min(y_open, y_close)
-        height = max(1.0, abs(y_close - y_open))
-        body = QRectF(x - body_w / 2, top, body_w, height)
-        fill = QColor(color)
-        fill.setAlpha(230)
-        painter.fillRect(body, fill)
-        painter.setPen(QPen(color, 1))
-        painter.drawRect(body)
+    visible_count = last - first + 1
+    use_lod = lod.should_use_lod(visible_count, rect.width())
+    _draw_candles_batched(
+        chart,
+        painter,
+        rect,
+        first,
+        last,
+        low,
+        high,
+        slot,
+        body_w,
+        use_lod=use_lod,
+    )
 
     if last >= first and chart._bars[last].is_live:
         bar = chart._bars[last]
@@ -400,9 +740,10 @@ def draw_live_price_tag(
     painter.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y))
     text = f"LIVE {_fmt_price(price, (high - low) / 5)}"
     painter.setFont(QFont(FONT_FAMILY_MONO, 8, QFont.Weight.Bold))
-    text_w = float(QFontMetrics(painter.font()).horizontalAdvance(text)) + 8.0
-    tag_h = 15.0
-    tag_w = max(62.0, min(text_w, max(62.0, chart.width() - rect.right() - 4.0)))
+    text_w = float(QFontMetrics(painter.font()).horizontalAdvance(text)) + 10.0
+    tag_h = 16.0
+    # Правый отступ оси рассчитан под «LIVE 999,999» с запасом — не обрезаем.
+    tag_w = max(62.0, text_w)
     tag = QRectF(rect.right() + 2, y - tag_h / 2, tag_w, tag_h)
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(color)
@@ -415,6 +756,15 @@ def draw_live_price_tag(
 # ==================== МУЛЬТИ-БАР ЗОНЫ НА ЦЕНЕ ====================
 
 
+def _same_zone(hovered, zone) -> bool:
+    return (
+        hovered is not None
+        and hovered.regime_key == zone.regime_key
+        and hovered.start_index == zone.start_index
+        and hovered.end_index == zone.end_index
+    )
+
+
 def draw_multi_zones_price(
     chart,
     painter: QPainter,
@@ -423,25 +773,21 @@ def draw_multi_zones_price(
     last: int,
     low: float,
     high: float,
+    *,
+    apply_hover: bool = True,
 ) -> None:
     """Спокойные границы зон и мягкая подсветка коридора при наведении."""
     zones = chart._visible_zones(first, last)
     if not zones:
         return
-    hovered = chart._hover_zone
+    hovered = chart._hover_zone if apply_hover else None
 
     for zone in zones:
         span = chart._zone_span(zone, rect, first, last)
         if span is None:
             continue
         x1, x2 = span
-        is_hovered = (
-            hovered is not None
-            and hovered.regime_key == zone.regime_key
-            and hovered.start_index == zone.start_index
-            and hovered.end_index == zone.end_index
-        )
-        if is_hovered:
+        if hovered is not None and _same_zone(hovered, zone):
             y_top = chart._price_to_y(zone.price_high, rect, low, high)
             y_bottom = chart._price_to_y(zone.price_low, rect, low, high)
             corridor = QRectF(
@@ -479,8 +825,42 @@ def _zone_label_fits(font: QFont, text: str, width: float) -> bool:
     return QFontMetrics(font).horizontalAdvance(text) <= width
 
 
+def _draw_ribbon_plaque_frame(
+    painter: QPainter, plaque: QRectF, color: QColor, *, hovered: bool
+) -> None:
+    fill = QColor(color)
+    fill.setAlpha(120 if hovered else 52)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(fill)
+    painter.drawRoundedRect(plaque, 4, 4)
+    border = QColor(color)
+    border.setAlpha(235 if hovered else 150)
+    pen = QPen(border, 1.4 if hovered else 1.0)
+    pen.setCosmetic(True)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawLine(
+        QPointF(plaque.left() + 3, plaque.top()),
+        QPointF(plaque.right() - 3, plaque.top()),
+    )
+    painter.drawLine(
+        QPointF(plaque.left(), plaque.top() + 2),
+        QPointF(plaque.left(), plaque.bottom() - 2),
+    )
+    painter.drawLine(
+        QPointF(plaque.right(), plaque.top() + 2),
+        QPointF(plaque.right(), plaque.bottom() - 2),
+    )
+
+
 def draw_multi_bar_ribbon(
-    chart, painter: QPainter, rect: QRectF, first: int, last: int
+    chart,
+    painter: QPainter,
+    rect: QRectF,
+    first: int,
+    last: int,
+    *,
+    apply_hover: bool = True,
 ) -> None:
     """Выделенная верхняя дорожка с цельными плашками многобарных зон."""
     painter.fillRect(rect, QColor(PALETTE["surface_alt"]))
@@ -504,48 +884,19 @@ def draw_multi_bar_ribbon(
     painter.setClipRect(rect)
     font_big = QFont(FONT_FAMILY_MONO, 8, QFont.Weight.Bold)
     font_small = QFont(FONT_FAMILY_MONO, 7, QFont.Weight.Bold)
+    hovered_zone = chart._hover_zone if apply_hover else None
     for zone in chart._visible_zones(first, last):
         span = chart._zone_span(zone, rect, first, last)
         if span is None:
             continue
         x1, x2 = span
         width = x2 - x1
-        hovered = chart._hover_zone
-        is_hovered = (
-            hovered is not None
-            and hovered.regime_key == zone.regime_key
-            and hovered.start_index == zone.start_index
-            and hovered.end_index == zone.end_index
-        )
+        is_hovered = hovered_zone is not None and _same_zone(hovered_zone, zone)
         plaque = QRectF(
             x1 + 1.0, rect.top() + 3.0, max(2.0, width - 2.0), rect.height() - 6.0
         )
         color = QColor(zone.color)
-
-        fill = QColor(color)
-        fill.setAlpha(120 if is_hovered else 52)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(fill)
-        painter.drawRoundedRect(plaque, 4, 4)
-
-        border = QColor(color)
-        border.setAlpha(235 if is_hovered else 150)
-        pen = QPen(border, 1.4 if is_hovered else 1.0)
-        pen.setCosmetic(True)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawLine(
-            QPointF(plaque.left() + 3, plaque.top()),
-            QPointF(plaque.right() - 3, plaque.top()),
-        )
-        painter.drawLine(
-            QPointF(plaque.left(), plaque.top() + 2),
-            QPointF(plaque.left(), plaque.bottom() - 2),
-        )
-        painter.drawLine(
-            QPointF(plaque.right(), plaque.top() + 2),
-            QPointF(plaque.right(), plaque.bottom() - 2),
-        )
+        _draw_ribbon_plaque_frame(painter, plaque, color, hovered=is_hovered)
 
         vis_left = max(plaque.left(), rect.left())
         vis_right = min(plaque.right(), rect.right())
@@ -581,6 +932,63 @@ def draw_multi_bar_ribbon(
                 label,
             )
     painter.restore()
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+
+
+def draw_hover_overlay(
+    chart,
+    painter: QPainter,
+    price_rect: QRectF,
+    ribbon_rect: QRectF | None,
+    first: int,
+    last: int,
+    low: float,
+    high: float,
+) -> None:
+    """Динамический оверлей hover-зоны (коридор цены + подсветка плашки ленты).
+
+    Рисуется поверх кэшированного статического кадра, поэтому движение мыши
+    не инвалидирует базовый ``QPixmap``.
+    """
+    zone = chart._hover_zone
+    if zone is None or not chart._show_multi_bar:
+        return
+    span = chart._zone_span(zone, price_rect, first, last)
+    if span is not None:
+        x1, x2 = span
+        y_top = chart._price_to_y(zone.price_high, price_rect, low, high)
+        y_bottom = chart._price_to_y(zone.price_low, price_rect, low, high)
+        corridor = QRectF(
+            x1,
+            min(y_top, y_bottom),
+            max(1.0, x2 - x1),
+            max(1.0, abs(y_bottom - y_top)),
+        ).intersected(price_rect)
+        if corridor.width() > 1 and corridor.height() > 1:
+            fill = QColor(zone.color)
+            fill.setAlpha(20)
+            painter.fillRect(corridor, fill)
+            pen = QPen(QColor(zone.color), 1.2, Qt.PenStyle.DashLine)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(corridor)
+    if ribbon_rect is not None:
+        r_span = chart._zone_span(zone, ribbon_rect, first, last)
+        if r_span is not None:
+            x1, x2 = r_span
+            plaque = QRectF(
+                x1 + 1.0,
+                ribbon_rect.top() + 3.0,
+                max(2.0, (x2 - x1) - 2.0),
+                ribbon_rect.height() - 6.0,
+            )
+            painter.save()
+            painter.setClipRect(ribbon_rect)
+            _draw_ribbon_plaque_frame(
+                painter, plaque, QColor(zone.color), hovered=True
+            )
+            painter.restore()
     painter.setBrush(Qt.BrushStyle.NoBrush)
 
 
@@ -710,6 +1118,9 @@ def draw_crosshair(
     bar = chart._bars[index]
     x = chart._x_for_index(index, price_rect)
     bottom = z_rect.bottom() if z_rect is not None else price_rect.bottom()
+    # Лёгкий оверлей: отключаем Antialiasing ради минимального времени кадра.
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
     painter.setPen(QPen(QColor(PALETTE["text_muted"]), 1, Qt.PenStyle.DashLine))
     painter.drawLine(QPointF(x, price_rect.top()), QPointF(x, bottom))
 
@@ -718,7 +1129,8 @@ def draw_crosshair(
         painter.drawLine(QPointF(price_rect.left(), y), QPointF(price_rect.right(), y))
         ratio = (price_rect.bottom() - y) / max(1.0, price_rect.height())
         price = low + ratio * (high - low)
-        tag = QRectF(price_rect.right() + 2, y - 8, 68, 16)
+        tag_w = max(62.0, chart.width() - price_rect.right() - 4.0)
+        tag = QRectF(price_rect.right() + 2, y - 8, tag_w, 16)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(PALETTE["text"]))
         painter.drawRoundedRect(tag, 3, 3)
@@ -740,4 +1152,5 @@ def draw_crosshair(
     painter.setPen(QColor("#F8FAFC"))
     painter.setFont(QFont(FONT_FAMILY_MONO, 8))
     painter.drawText(tag, Qt.AlignmentFlag.AlignCenter, time_text)
+    painter.restore()
     painter.setBrush(Qt.BrushStyle.NoBrush)

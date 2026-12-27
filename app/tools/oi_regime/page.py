@@ -42,6 +42,7 @@ from app.tools.oi_regime.labels import (
     HIDE_CLOSES_LABEL,
     LAYER_OPTIONS as _LAYER_DEFAULTS,
     SENSITIVITY_PRESETS as _PRESETS,
+    WEAK_SPOT_LABEL,
 )
 from app.tools.oi_regime.legend_dialog import OIRegimeLegendDialog
 from app.tools.oi_regime.stats_dialog import OutcomeStatsDialog
@@ -102,6 +103,7 @@ class OIRegimePage(QWidget):
         self._bg_actions: dict[str, QAction] = {}
         self._stats_dialog: OutcomeStatsDialog | None = None
         self._legend_dialog: OIRegimeLegendDialog | None = None
+        self._feed_sizes: list[int] | None = None
         self._params_timer = QTimer(self)
         self._params_timer.setSingleShot(True)
         self._params_timer.setInterval(110)
@@ -141,9 +143,11 @@ class OIRegimePage(QWidget):
 
         feed_panel = QFrame()
         feed_panel.setObjectName("OiFeedPanel")
+        feed_panel.setMinimumWidth(240)
         feed_lay = QVBoxLayout(feed_panel)
         feed_lay.setContentsMargins(0, 0, 0, 0)
         feed_lay.addWidget(self.feed)
+        self._feed_panel = feed_panel
         self._splitter.addWidget(feed_panel)
 
         self._splitter.setStretchFactor(0, 77)
@@ -215,6 +219,29 @@ class OIRegimePage(QWidget):
 
         row1.addStretch(1)
 
+        # Инфо-бейджи ATR и OI-архива — в свободной центральной части 1-й строки.
+        self._atr_lbl = QLabel("ATR(14): —")
+        self._atr_lbl.setObjectName("OiAtrBadge")
+        self._atr_lbl.setToolTip("Wilder ATR(14) по закрытым свечам текущего таймфрейма")
+        self._atr_lbl.setSizePolicy(
+            QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
+        )
+
+        self._archive_lbl = QLabel("Архив: —")
+        self._archive_lbl.setObjectName("OiToolbarLabel")
+        self._archive_lbl.setToolTip(
+            "С какой даты копится OI-архив SQLite и сколько закрытых баров с OI "
+            "участвует в статистике"
+        )
+        self._archive_lbl.setSizePolicy(
+            QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
+        )
+        row1.addWidget(self._atr_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        row1.addSpacing(6)
+        row1.addWidget(self._archive_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        row1.addSpacing(8)
+        row1.addStretch(1)
+
         self._status_lbl = QLabel("Готово к загрузке")
         self._status_lbl.setObjectName("OiStatusBadge")
         self._status_lbl.setProperty("state", "ok")
@@ -264,18 +291,19 @@ class OIRegimePage(QWidget):
         row2.setContentsMargins(0, 0, 0, 0)
         row2.setSpacing(8)
 
-        self._abs_cb = QCheckBox("Только с Поглощением")
-        self._abs_cb.setToolTip("Фильтровать ленту и маркеры графика")
+        self._abs_cb = QCheckBox("Поглощения")
+        self._abs_cb.setToolTip("Только с Поглощением: фильтровать ленту и маркеры графика")
         self._abs_cb.toggled.connect(self._on_filter_options_changed)
-        self._weak_cb = QCheckBox("Скрыть слабые без Спота")
-        self._weak_cb.setToolTip("Оставить только события с подтверждением или дивергенцией спота")
+        self._weak_cb = QCheckBox(WEAK_SPOT_LABEL)
+        self._weak_cb.setToolTip("Скрыть слабые без Спота: только подтверждение или дивергенция спота")
         self._weak_cb.toggled.connect(self._on_filter_options_changed)
         self._closes_cb = QCheckBox(HIDE_CLOSES_LABEL)
         self._closes_cb.setToolTip(
             "Скрыть события и зоны закрытия позиций (−Лонг / −Шорт) на графике и в ленте"
         )
         self._closes_cb.toggled.connect(self._on_filter_options_changed)
-        self._z_cb = QCheckBox("Подграфик Z-score")
+        self._z_cb = QCheckBox("Z-score")
+        self._z_cb.setToolTip("Показывать или скрывать подграфик Z-score")
         self._z_cb.setChecked(True)
         self._z_cb.toggled.connect(self._on_zscore_toggled)
 
@@ -327,41 +355,34 @@ class OIRegimePage(QWidget):
         )
         self._legend_btn.clicked.connect(self._show_legend)
 
-        self._atr_lbl = QLabel("ATR(14): —")
-        self._atr_lbl.setObjectName("OiAtrBadge")
-        self._atr_lbl.setToolTip("Wilder ATR(14) по закрытым свечам текущего таймфрейма")
-        self._atr_lbl.setSizePolicy(
-            QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
+        self._feed_cb = QCheckBox("Лента")
+        self._feed_cb.setToolTip(
+            "Показывать правую панель «Лента аномалий» (при скрытии график на всю ширину)"
         )
+        self._feed_cb.setChecked(True)
+        self._feed_cb.toggled.connect(self._on_feed_toggled)
 
-        self._archive_lbl = QLabel("OI-архив: —")
-        self._archive_lbl.setObjectName("OiToolbarLabel")
-        self._archive_lbl.setToolTip(
-            "С какой даты копится OI-архив SQLite и сколько закрытых баров с OI "
-            "участвует в статистике"
-        )
-        self._archive_lbl.setSizePolicy(
-            QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
-        )
-
-        # Строка 2: фильтры → зазор → инструменты/ATR → растяжка → пороги справа.
+        # Строка 2: фильтры, инструменты и (справа) параметры расчёта.
         row2.addWidget(self._abs_cb, 0, Qt.AlignmentFlag.AlignVCenter)
         row2.addWidget(self._weak_cb, 0, Qt.AlignmentFlag.AlignVCenter)
         row2.addWidget(self._closes_cb, 0, Qt.AlignmentFlag.AlignVCenter)
         row2.addWidget(self._z_cb, 0, Qt.AlignmentFlag.AlignVCenter)
-        row2.addSpacing(8)
+        sep2 = QFrame()
+        sep2.setObjectName("SidebarDivider")
+        sep2.setFixedWidth(1)
+        sep2.setFixedHeight(18)
+        row2.addWidget(sep2, 0, Qt.AlignmentFlag.AlignVCenter)
         row2.addWidget(self._layers_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         row2.addWidget(self._stats_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         row2.addWidget(self._legend_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-        row2.addWidget(self._atr_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
-        row2.addWidget(self._archive_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        row2.addWidget(self._feed_cb, 0, Qt.AlignmentFlag.AlignVCenter)
         row2.addStretch(1)
 
         self._toi_spin = QDoubleSpinBox()
         self._toi_spin.setRange(0.5, 6.0)
         self._toi_spin.setSingleStep(0.1)
         self._toi_spin.setDecimals(1)
-        self._toi_spin.setFixedWidth(66)
+        self._toi_spin.setFixedWidth(72)
         self._toi_spin.setSizePolicy(
             QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed
         )
@@ -377,7 +398,7 @@ class OIRegimePage(QWidget):
         self._tdelta_spin.setRange(0.5, 6.0)
         self._tdelta_spin.setSingleStep(0.1)
         self._tdelta_spin.setDecimals(1)
-        self._tdelta_spin.setFixedWidth(66)
+        self._tdelta_spin.setFixedWidth(72)
         self._tdelta_spin.setSizePolicy(
             QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed
         )
@@ -391,7 +412,7 @@ class OIRegimePage(QWidget):
 
         self._window_spin = QSpinBox()
         self._window_spin.setRange(15, 400)
-        self._window_spin.setFixedWidth(58)
+        self._window_spin.setFixedWidth(72)
         self._window_spin.setSizePolicy(
             QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed
         )
@@ -406,7 +427,7 @@ class OIRegimePage(QWidget):
         self._depth_spin = QSpinBox()
         self._depth_spin.setRange(200, 3000)
         self._depth_spin.setSingleStep(100)
-        self._depth_spin.setFixedWidth(74)
+        self._depth_spin.setFixedWidth(84)
         self._depth_spin.setSizePolicy(
             QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed
         )
@@ -422,7 +443,7 @@ class OIRegimePage(QWidget):
         row2.addWidget(self._depth_spin, 0, Qt.AlignmentFlag.AlignVCenter)
         outer.addLayout(row2)
 
-        # Вертикальное центрирование всех виджетов обеих строк.
+        # Вертикальное центрирование всех виджетов строк.
         for row in (row1, row2):
             for index in range(row.count()):
                 widget = row.itemAt(index).widget()
@@ -493,6 +514,11 @@ class OIRegimePage(QWidget):
             if settings is not None
             else bool(DEFAULT_CONFIG["OI_HIDE_CLOSES"])
         )
+        show_feed = (
+            bool(settings.oi_show_feed)
+            if settings is not None
+            else bool(DEFAULT_CONFIG["OI_SHOW_FEED"])
+        )
         depth = (
             int(settings.oi_visible_bars)
             if settings is not None
@@ -509,6 +535,9 @@ class OIRegimePage(QWidget):
             self._closes_cb.setChecked(bool(hide_closes))
         with QSignalBlocker(self._z_cb):
             self._z_cb.setChecked(bool(show_z))
+        with QSignalBlocker(self._feed_cb):
+            self._feed_cb.setChecked(bool(show_feed))
+        self._apply_feed_visibility(bool(show_feed))
         with QSignalBlocker(self._depth_spin):
             self._depth_spin.setValue(max(200, min(3000, int(depth))))
         with QSignalBlocker(self._toi_spin):
@@ -646,6 +675,29 @@ class OIRegimePage(QWidget):
 
     def _on_zscore_toggled(self, enabled: bool) -> None:
         self.chart.set_show_zscore(enabled)
+        if self._updating:
+            return
+        self._save_toolbar_state()
+
+    def _apply_feed_visibility(self, visible: bool) -> None:
+        """Скрывает/показывает правую панель ленты; график занимает всю ширину."""
+        panel = self._feed_panel
+        if visible:
+            if not panel.isHidden():
+                return
+            panel.show()
+            if self._feed_sizes:
+                self._splitter.setSizes(self._feed_sizes)
+            return
+        if panel.isHidden():
+            return
+        sizes = self._splitter.sizes()
+        if len(sizes) == 2 and sizes[1] > 0:
+            self._feed_sizes = sizes
+        panel.hide()
+
+    def _on_feed_toggled(self, checked: bool) -> None:
+        self._apply_feed_visibility(bool(checked))
         if self._updating:
             return
         self._save_toolbar_state()
@@ -804,6 +856,7 @@ class OIRegimePage(QWidget):
             "OI_HIDE_WEAK_NO_SPOT": self._weak_cb.isChecked(),
             "OI_HIDE_CLOSES": self._closes_cb.isChecked(),
             "OI_SHOW_Z_SUBPLOT": self._z_cb.isChecked(),
+            "OI_SHOW_FEED": self._feed_cb.isChecked(),
             "OI_LIVE_ENABLED": self._live_cb.isChecked(),
             "OI_TF_PROFILE_OVERRIDES": self._overrides_payload(),
             "OI_ANOMALY_BG": self._bg_mode_from_actions(),
@@ -864,6 +917,9 @@ class OIRegimePage(QWidget):
                 self._closes_cb.setChecked(bool(DEFAULT_CONFIG["OI_HIDE_CLOSES"]))
             with QSignalBlocker(self._z_cb):
                 self._z_cb.setChecked(bool(DEFAULT_CONFIG["OI_SHOW_Z_SUBPLOT"]))
+            with QSignalBlocker(self._feed_cb):
+                self._feed_cb.setChecked(bool(DEFAULT_CONFIG["OI_SHOW_FEED"]))
+            self._apply_feed_visibility(bool(DEFAULT_CONFIG["OI_SHOW_FEED"]))
             self.chart.set_show_zscore(self._z_cb.isChecked())
             self.chart.set_thresholds(float(default_toi), float(default_tdelta))
             for key, (config_key, _label) in _LAYER_DEFAULTS.items():
@@ -913,6 +969,12 @@ class OIRegimePage(QWidget):
 
 
     # ==================== ДАННЫЕ И СТАТУС ====================
+
+    def stop_timers(self) -> None:
+        """Останавливает все QTimer страницы (вызывается при shutdown инструмента)."""
+        for timer in (self._params_timer, self._save_timer):
+            if timer.isActive():
+                timer.stop()
 
     def clear_data(self) -> None:
         """Очищает график/ленту/плашки при смене тикера (до прихода новых данных)."""
@@ -986,7 +1048,7 @@ class OIRegimePage(QWidget):
             stats.generated_bars if stats is not None else 0
         )
         if first is None:
-            self._archive_lbl.setText("OI-архив: нет баров с OI")
+            self._archive_lbl.setText("Архив: —")
             self._archive_lbl.setToolTip(
                 "OI-архив SQLite пуст — статистика появится после накопления баров с OI"
             )
@@ -1001,9 +1063,7 @@ class OIRegimePage(QWidget):
             if last is not None
             else "—"
         )
-        self._archive_lbl.setText(
-            f"OI-архив с {first_text} · {oi_bars} бар с OI"
-        )
+        self._archive_lbl.setText(f"Архив: {int(oi_bars)}б")
         self._archive_lbl.setToolTip(
             f"OI-архив SQLite: с {first_text} по {last_text} · закрытых баров с OI: "
             f"{oi_bars} · всего закрытых баров в архиве: {total}"

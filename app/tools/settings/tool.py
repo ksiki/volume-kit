@@ -33,6 +33,9 @@ class SettingsTool(BaseTool):
         if self.is_widget_created:
             self.page.load_from_disk()
 
+    def shutdown(self, timeout: float = 1.0) -> None:
+        super().shutdown(timeout)
+
     def _on_saved(self, cfg: dict[str, Any], recalculate: bool) -> None:
         self.context.host.set_symbol(str(cfg.get("SYMBOL", self.context.config.current.symbol)))
         # Единая шина: инструменты сами решают, изменились ли их параметры.

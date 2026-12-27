@@ -8,9 +8,11 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import (
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -64,8 +66,8 @@ class AnomalyCard(QFrame):
         self.setToolTip("Нажмите, чтобы перейти к свече на графике")
 
         root = QHBoxLayout(self)
-        root.setContentsMargins(0, 0, 10, 0)
-        root.setSpacing(9)
+        root.setContentsMargins(0, 0, 8, 0)
+        root.setSpacing(8)
 
         strip = QFrame()
         strip.setFixedWidth(4)
@@ -104,11 +106,14 @@ class AnomalyCard(QFrame):
             f"{pct_suffix}"
         )
         strength.setObjectName("OiFeedStrength")
+        strength.setWordWrap(True)
+        strength.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
 
-        middle = QHBoxLayout()
-        middle.setContentsMargins(0, 0, 0, 0)
-        middle.setSpacing(6)
-
+        badge_row = QHBoxLayout()
+        badge_row.setContentsMargins(0, 0, 0, 0)
+        badge_row.setSpacing(6)
         badge_text = regime_badge_text(
             event.regime_key, event.regime_label, event.is_absorption
         )
@@ -118,14 +123,13 @@ class AnomalyCard(QFrame):
             f"background-color: {event.color}; color: #FFFFFF; border: none;"
         )
         badge.setToolTip(event.regime_label)
-        middle.addWidget(badge)
-        middle.addStretch(1)
-        middle.addWidget(strength)
-        body.addLayout(middle)
+        badge_row.addWidget(badge)
+        badge_row.addStretch(1)
+        body.addLayout(badge_row)
+        # Метрики — отдельной строкой с переносом, чтобы не обрезались справа.
+        body.addWidget(strength)
 
-        pills = QHBoxLayout()
-        pills.setContentsMargins(0, 0, 0, 0)
-        pills.setSpacing(5)
+        pill_widgets: list[QLabel] = []
         if event.is_absorption:
             absorption = QLabel(
                 "⚠ Поглощение без OI" if event.is_standalone_absorption else "⚠ Поглощение"
@@ -134,23 +138,23 @@ class AnomalyCard(QFrame):
             absorption.setProperty("variant", "warn")
             if event.absorption_reason:
                 absorption.setToolTip(event.absorption_reason)
-            pills.addWidget(absorption)
+            pill_widgets.append(absorption)
         if event.spot_status == SPOT_STATUS_SYNC:
             sync = QLabel("✓ Спот")
             sync.setObjectName("OiPill")
             sync.setProperty("variant", "ok")
-            pills.addWidget(sync)
+            pill_widgets.append(sync)
         elif event.spot_status == SPOT_STATUS_DIV:
             div = QLabel("⚡ Диверг.")
             div.setObjectName("OiPill")
             div.setProperty("variant", "div")
-            pills.addWidget(div)
+            pill_widgets.append(div)
         elif event.spot_status == SPOT_STATUS_PASSIVE:
             passive = QLabel("○ Слабый спот")
             passive.setObjectName("OiPill")
             passive.setProperty("variant", "passive")
             passive.setToolTip("Спот пассивен при сильном изменении OI")
-            pills.addWidget(passive)
+            pill_widgets.append(passive)
         if event.is_single_exchange_led and event.dominant_exchange:
             led_label = {
                 "bybit": "Bybit-led",
@@ -168,9 +172,25 @@ class AnomalyCard(QFrame):
                 f"Основной прирост/сброс OI прошёл на "
                 f"{event.dominant_exchange.upper()}{share_text}"
             )
-            pills.addWidget(led)
-        pills.addStretch(1)
-        body.addLayout(pills)
+            pill_widgets.append(led)
+        if pill_widgets:
+            pills = QGridLayout()
+            pills.setContentsMargins(0, 0, 0, 0)
+            pills.setHorizontalSpacing(5)
+            pills.setVerticalSpacing(4)
+            for position, pill in enumerate(pill_widgets):
+                pill.setSizePolicy(
+                    QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
+                )
+                pills.addWidget(
+                    pill,
+                    position // 2,
+                    position % 2,
+                    Qt.AlignmentFlag.AlignLeft,
+                )
+            pills.setColumnStretch(0, 1)
+            pills.setColumnStretch(1, 1)
+            body.addLayout(pills)
 
         root.addLayout(body, 1)
 

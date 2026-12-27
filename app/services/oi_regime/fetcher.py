@@ -418,7 +418,8 @@ class OIRegimeFetcher:
         if not tasks:
             return results, errors
         workers = max(1, min(len(tasks), 6))
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="oi-regime") as pool:
+        pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="oi-regime")
+        try:
             futures = {pool.submit(task): name for name, task in tasks.items()}
             for future, name in futures.items():
                 try:
@@ -427,6 +428,10 @@ class OIRegimeFetcher:
                     raise
                 except Exception as exc:  # noqa: BLE001 - необязательный источник
                     errors[name] = exc
+        finally:
+            # Не блокируем выход/отмену на зависшем сетевом потоке:
+            # отменяем ещё не стартовавшие задачи и не ждём завершения.
+            pool.shutdown(wait=False, cancel_futures=True)
         return results, errors
 
     @staticmethod

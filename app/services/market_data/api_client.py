@@ -54,6 +54,9 @@ class MarketDataClient:
 
     def _session_for_thread(self) -> requests.Session:
         session = getattr(self._local, "session", None)
+        if session is not None and getattr(session, "closed", False):
+            # Сессия была принудительно закрыта при shutdown — создаём новую.
+            session = None
         if session is None:
             session = create_http_session()
             session.headers.update({"User-Agent": "VolumeKit/1.0 (+market-data)"})

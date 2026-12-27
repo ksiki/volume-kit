@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Protocol
 
 from app.core.config import AppSettings, ConfigService
+from app.core.http_client import close_all_http_sessions
 
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QWidget
@@ -158,5 +159,74 @@ class BaseTool(ABC):
     def on_shown(self) -> None:
         """Хук каждого показа вкладки инструмента."""
 
-    def shutdown(self) -> None:
-        """Освобождает ресурсы инструмента при закрытии окна."""
+    def shutdown(self, timeout: float = 1.0) -> None:
+        """Освобождает ресурсы инструмента при закрытии окна (ограниченный таймаут)."""
+        widget = self._widget
+        if widget is None:
+            return
+        cleanup = getattr(widget, "shutdown_resources", None)
+        if callable(cleanup):
+            try:
+                cleanup()
+            except Exception:  # noqa: BLE001 - закрытие не должно падать
+                log.exception("Ошибка освобождения ресурсов виджета %s", self.tool_id)
+
+
+def shutdown_worker(worker: Any, timeout: float = 1.0, *, label: str = "Worker") -> bool:
+    """Корректно и быстро останавливает QThread-воркер с жёстким бюджетом.
+
+    Возвращает ``True``, если поток пришлось завершить принудительно.
+    Не блокирует выход дольше ``timeout`` + небольшой запас на terminate.
+    """
+    if worker is None:
+        return False
+    try:
+        running = bool(worker.isRunning())
+    except Exception:  # noqa: BLE001
+        return False
+    if not running:
+        _safe_delete_later(worker)
+        return False
+    cancel = getattr(worker, "cancel", None)
+    try:
+        if callable(cancel):
+            cancel()
+        elif hasattr(worker, "requestInterruption"):
+            worker.requestInterruption()
+    except Exception:  # noqa: BLE001
+        log.debug("%s: ошибка отмены воркера", label, exc_info=True)
+    # Закрываем активные HTTP-пулы, чтобы зависший сетевой запрос прервался сразу.
+    try:
+        close_all_http_sessions()
+    except Exception:  # noqa: BLE001
+        log.debug("%s: ошибка закрытия HTTP-сессий", label, exc_info=True)
+    budget_ms = max(1, int(max(0.0, float(timeout)) * 1000))
+    forced = False
+    try:
+        finished = bool(worker.wait(budget_ms))
+    except Exception:  # noqa: BLE001
+        finished = False
+    if not finished:
+        forced = True
+        log.warning(
+            "%s: воркер не завершился за %.2f с — принудительное завершение",
+            label,
+            float(timeout),
+            extra={"tool": label},
+        )
+        try:
+            worker.terminate()
+            worker.wait(150)
+        except Exception:  # noqa: BLE001
+            log.debug("%s: ошибка terminate воркера", label, exc_info=True)
+    _safe_delete_later(worker)
+    return forced
+
+
+def _safe_delete_later(worker: Any) -> None:
+    delete_later = getattr(worker, "deleteLater", None)
+    if callable(delete_later):
+        try:
+            delete_later()
+        except Exception:  # noqa: BLE001
+            pass

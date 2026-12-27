@@ -181,5 +181,7 @@ def update_hover_from_pos(chart, pos: QPointF) -> None:
     if changed:
         chart_tooltip.update_tooltip(chart)
     else:
+        # Индекс и hover-зона не изменились: HTML-тултип не пересобираем,
+        # только двигаем окно и перерисовываем лёгкий crosshair-оверлей.
         chart_tooltip.position_tooltip(chart)
     chart.update()

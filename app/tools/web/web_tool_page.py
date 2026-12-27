@@ -393,3 +393,32 @@ class WebToolPage(QWidget):
             return
         js = build_isolation_js(self._target_class, self._isolated)
         self._view.page().runJavaScript(js)
+
+    # ==================== ЗАВЕРШЕНИЕ ====================
+
+    def shutdown_resources(self) -> None:
+        """Останавливает страницу и освобождает QWebEngineView при закрытии окна."""
+        view = self._view
+        self._view = None
+        if view is None:
+            return
+        page = None
+        try:
+            view.stop()
+            page = view.page()
+            view.setPage(None)
+        except Exception:  # noqa: BLE001 - закрытие не должно падать
+            log.debug("Не удалось корректно остановить QWebEngineView", exc_info=True)
+        if page is not None:
+            try:
+                page.deleteLater()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            view.deleteLater()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self.shutdown_resources()
+        super().closeEvent(event)

@@ -8,9 +8,17 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPolygonF
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QPainter,
+    QPen,
+    QPolygonF,
+)
 
 from app.services.oi_regime.models import SPOT_STATUS_DIV, SPOT_STATUS_SYNC
+from app.tools.oi_regime.chart import lod
 from app.tools.oi_regime.chart.render_price import ABSORPTION_COLOR, STANDALONE_COLOR
 from app.tools.oi_regime.labels import regime_badge_text, regime_compact_text
 from app.ui.theme import FONT_FAMILY_MONO, PALETTE
@@ -78,6 +86,75 @@ def draw_markers(
     high: float,
     span: float,
 ) -> None:
+    slot = chart._slot_width(rect)
+    view_start, _ = chart._view_start_end()
+    if slot < MARKER_MIN_LABEL_SLOT:
+        # Слишком плотно: только компактные точки поглощений (без полного
+        # сканирования всех баров), схлопнутые до одного на пиксельный столбец.
+        series = getattr(chart, "_lod_series", None)
+        dense: list[int]
+        if series:
+            mask = chart._lod_marked_mask()
+            absorption = series["absorption"]
+            dense = [
+                index
+                for index in range(first, last + 1)
+                if mask[index] and absorption[index]
+            ]
+        else:
+            dense = [
+                index
+                for index in range(first, last + 1)
+                if chart._is_bar_marked(chart._bars[index])
+                and marker_priority(
+                    chart._bars[index].regime_key,
+                    chart._bars[index].is_absorption,
+                )
+                == 0
+            ]
+        if len(dense) > max(32, int(rect.width())):
+            dense = lod.compress_by_pixel(dense, rect.width(), view_start, slot)
+        standalone: list[int] = []
+        if chart._show_standalone_absorption:
+            standalone = [
+                index
+                for index in range(first, last + 1)
+                if chart._bars[index].is_standalone_absorption
+                and (
+                    not chart._hide_weak_spot
+                    or chart._bars[index].spot_status
+                    in (SPOT_STATUS_SYNC, SPOT_STATUS_DIV)
+                )
+            ]
+            if len(standalone) > max(32, int(rect.width())):
+                standalone = lod.compress_by_pixel(
+                    standalone, rect.width(), view_start, slot
+                )
+        groups: dict[str, list[QRectF]] = {}
+        bottom = rect.bottom()
+        scale = rect.height() / (high - low) if high > low else 0.0
+        top_limit = rect.top() + 3.0
+        for index in dense:
+            bar = chart._bars[index]
+            x = rect.left() + (index - view_start + 0.5) * slot
+            y = bottom - (bar.high - low) * scale - 5.0
+            if y < top_limit:
+                y = top_limit
+            color_key = bar.color or PALETTE["accent"]
+            groups.setdefault(color_key, []).append(
+                QRectF(x - 2.0, y - 2.0, 4.0, 4.0)
+            )
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        painter.setPen(Qt.PenStyle.NoPen)
+        for color_key, rects in groups.items():
+            painter.setBrush(QColor(color_key))
+            painter.drawRects(rects)
+        painter.restore()
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        _draw_standalone(chart, painter, rect, low, high, standalone)
+        return
+
     entries = [
         (index, chart._bars[index])
         for index in range(first, last + 1)
@@ -98,22 +175,10 @@ def draw_markers(
     )
     if not entries and not standalone:
         return
-
-    slot = chart._slot_width(rect)
-    if slot < MARKER_MIN_LABEL_SLOT:
-        # Слишком плотно: оставляем только компактные точки поглощений.
-        painter.setPen(Qt.PenStyle.NoPen)
-        for index, bar in entries:
-            if marker_priority(bar.regime_key, bar.is_absorption) > 0:
-                continue
-            x = chart._x_for_index(index, rect)
-            y = chart._price_to_y(bar.high, rect, low, high) - 5.0
-            y = max(rect.top() + 3.0, y)
-            painter.setBrush(QColor(bar.color or PALETTE["accent"]))
-            painter.drawEllipse(QPointF(x, y), 2.2, 2.2)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        _draw_standalone(chart, painter, rect, low, high, standalone)
-        return
+    if len(standalone) > max(32, int(rect.width())):
+        standalone = lod.compress_by_pixel(
+            standalone, rect.width(), view_start, slot
+        )
 
     compact = slot < MARKER_COMPACT_SLOT
     font = QFont(FONT_FAMILY_MONO, 7 if compact else 8, QFont.Weight.Bold)
