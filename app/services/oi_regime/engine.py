@@ -23,6 +23,7 @@ from app.services.oi_regime.models import (
     SPOT_STATUS_SYNC,
     SPOT_STATUS_UNAVAILABLE,
     AnomalyEvent,
+    ArchiveCoverage,
     CandleBar,
     MultiBarZone,
     OutcomeHorizonRow,
@@ -30,8 +31,10 @@ from app.services.oi_regime.models import (
     RegimeBundle,
     RegimeOutcomeRow,
     RegimeParams,
+    SetupStats,
     TrapLevel,
 )
+from app.services.oi_regime.setups import compute_setup_stats
 
 log = logging.getLogger(__name__)
 
@@ -61,59 +64,81 @@ _MAX_TRAP_LEVELS = 8
 # ==================== ROBUST Z ====================
 
 
-def _mad_last(window: np.ndarray) -> float:
-    values = np.asarray(window, dtype=np.float64)
-    values = values[np.isfinite(values)]
-    if values.size == 0:
-        return float("nan")
-    median = float(np.median(values))
-    return float(np.median(np.abs(values - median)))
-
-
-def _meanad_last(window: np.ndarray) -> float:
-    values = np.asarray(window, dtype=np.float64)
-    values = values[np.isfinite(values)]
-    if values.size == 0:
-        return float("nan")
-    median = float(np.median(values))
-    return float(np.mean(np.abs(values - median)))
-
-
 def _rolling_robust_z(
-    series: pd.Series, window: int, shift: int = 1
+    series: pd.Series,
+    window: int,
+    shift: int = 1,
+    floor_frac: float = 0.0,
 ) -> tuple[pd.Series, pd.Series]:
-    """Robust Z по предшествующим N значениям с настраиваемым сдвигом базы."""
+    """Robust Z по предшествующим N значениям с настраиваемым сдвигом базы.
+
+    Векторизованная реализация: ``sliding_window_view`` + ``np.median`` по
+    оси окон (без Python-callback на каждое окно).
+
+    Масштаб: ``sigma = MAD / 0.6745`` (``_MAD_TO_SIGMA`` — тот же коэффициент,
+    что и в прежней формуле ``0.6745 * (x - median) / MAD``).
+    При ``floor_frac > 0`` включается MAD floor:
+    ``scale = max(MAD / 0.6745, floor_frac * mean(|x|))`` — защита от провала
+    в MeanAD/нулевой масштаб на «плоских» окнах (без выбросов и разброса).
+    При ``floor_frac == 0`` результат совпадает с прежней реализацией
+    (``MAD → MeanAD-fallback → 0``) с точностью до порядка float-операций.
+    """
     window = max(1, int(window))
     shift = max(1, int(shift))
+    floor_frac = max(0.0, float(floor_frac))
     values = pd.to_numeric(series, errors="coerce").astype(np.float64)
-    prev = values.shift(shift)
-
-    median = prev.rolling(window, min_periods=window).median()
-    mad = prev.rolling(window, min_periods=window).apply(_mad_last, raw=True)
-    meanad = prev.rolling(window, min_periods=window).apply(_meanad_last, raw=True)
-    scale = meanad * _MEANAD_TO_SIGMA
-    valid_count = prev.notna().rolling(window, min_periods=0).sum()
-
-    z = pd.Series(np.nan, index=values.index, dtype=np.float64)
-    base = values.notna() & median.notna()
-
-    primary = base & mad.notna() & (mad > _EPS)
-    z.loc[primary] = (
-        _MAD_TO_SIGMA * (values.loc[primary] - median.loc[primary]) / mad.loc[primary]
+    n = int(values.size)
+    z = np.full(n, np.nan, dtype=np.float64)
+    warmup = np.ones(n, dtype=bool)
+    if n == 0:
+        return (
+            pd.Series(z, index=values.index, dtype=np.float64),
+            pd.Series(warmup, index=values.index, dtype=bool),
+        )
+    prev = values.shift(shift).to_numpy(dtype=np.float64)
+    current = values.to_numpy(dtype=np.float64)
+    finite = np.isfinite(prev)
+    # Количество валидных значений в окне [i-window+1; i] (как rolling(min_periods=window)).
+    # np.convolve('full')[k] = сумма prev[k-window+1 .. k], поэтому берём первые n элементов.
+    counts = np.convolve(
+        finite.astype(np.int64), np.ones(window, dtype=np.int64), mode="full"
+    )[:n]
+    valid_windows = np.flatnonzero(counts >= window)
+    if window <= n and valid_windows.size:
+        windows = np.lib.stride_tricks.sliding_window_view(prev, window)
+        # Строка r соответствует окну, заканчивающемуся в индексе r + window - 1.
+        rows = valid_windows - (window - 1)
+        selected = windows[rows]
+        center = np.median(selected, axis=1)
+        deviations = np.abs(selected - center[:, None])
+        mad = np.median(deviations, axis=1)
+        cur = current[valid_windows]
+        finite_cur = np.isfinite(cur)
+        z_vals = np.full(valid_windows.size, np.nan, dtype=np.float64)
+        if floor_frac > 0.0:
+            mean_abs = np.mean(np.abs(selected), axis=1)
+            # sigma = MAD / 0.6745; floor задаёт минимальный масштаб.
+            scale = np.maximum(mad / _MAD_TO_SIGMA, floor_frac * mean_abs)
+            positive = finite_cur & (scale > _EPS)
+            z_vals[positive] = (cur[positive] - center[positive]) / scale[positive]
+            degenerate = finite_cur & (scale <= _EPS)
+            z_vals[degenerate] = 0.0
+        else:
+            meanad = np.mean(deviations, axis=1)
+            mad_scale = np.where(mad > _EPS, mad / _MAD_TO_SIGMA, np.nan)
+            meanad_scale = np.where(meanad > _EPS, meanad * _MEANAD_TO_SIGMA, np.nan)
+            primary = finite_cur & np.isfinite(mad_scale)
+            z_vals[primary] = (cur[primary] - center[primary]) / mad_scale[primary]
+            fallback = finite_cur & ~np.isfinite(mad_scale) & np.isfinite(meanad_scale)
+            z_vals[fallback] = (cur[fallback] - center[fallback]) / meanad_scale[fallback]
+            degenerate = finite_cur & ~np.isfinite(mad_scale) & ~np.isfinite(meanad_scale)
+            z_vals[degenerate] = 0.0
+        z[valid_windows] = z_vals
+        warmup[valid_windows] = ~finite_cur | ~np.isfinite(center)
+    return (
+        pd.Series(z, index=values.index, dtype=np.float64),
+        pd.Series(warmup, index=values.index, dtype=bool),
     )
-
-    fallback = base & (mad.isna() | (mad <= _EPS)) & scale.notna() & (scale > _EPS)
-    z.loc[fallback] = (values.loc[fallback] - median.loc[fallback]) / scale.loc[fallback]
-
-    degenerate = (
-        base
-        & (mad.isna() | (mad <= _EPS))
-        & (scale.isna() | (scale <= _EPS))
-    )
-    z.loc[degenerate] = 0.0
-
-    warmup = (valid_count < window) | values.isna()
-    return z, warmup.astype(bool)
 
 
 def _opt_float(value: object) -> float | None:
@@ -173,12 +198,17 @@ def _delta_oi_pct_series(frame: pd.DataFrame, active_exchanges: list[str]) -> pd
     return result
 
 
-def _atr14_context(frame: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
+def _atr14_context(
+    frame: pd.DataFrame, seed_atr: float | None = None
+) -> tuple[pd.Series, pd.Series]:
     """Wilder ATR(14) строго по закрытым свечам и ATR предыдущей закрытой свечи.
 
     Незакрытая LIVE-свеча не участвует в расчёте и не «дёргает» сглаживание.
     Возвращает две серии на индексе кадра: ATR текущей закрытой свечи и ATR
     предыдущей закрытой свечи (для отношения размаха бара к предыдущему ATR).
+
+    ``seed_atr`` позволяет продолжить сглаживание с известного значения ATR
+    (используется при домашнем пересчёте только live-хвоста из кэша аналитики).
     """
     empty = pd.Series(np.nan, index=frame.index, dtype=np.float64)
     if frame is None or frame.empty:
@@ -205,7 +235,17 @@ def _atr14_context(frame: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         axis=1,
     ).max(axis=1)
     tr.iloc[0] = high.iloc[0] - low.iloc[0]
-    atr = tr.ewm(alpha=1.0 / 14.0, min_periods=14, adjust=False).mean()
+    if seed_atr is not None and np.isfinite(float(seed_atr)):
+        alpha = 1.0 / 14.0
+        prev = float(seed_atr)
+        tr_values = tr.to_numpy(dtype=np.float64)
+        smoothed = np.empty(tr_values.size, dtype=np.float64)
+        for idx in range(tr_values.size):
+            prev = prev + alpha * (tr_values[idx] - prev)
+            smoothed[idx] = prev
+        atr = pd.Series(smoothed, index=tr.index, dtype=np.float64)
+    else:
+        atr = tr.ewm(alpha=1.0 / 14.0, min_periods=14, adjust=False).mean()
     prev_atr = atr.shift(1)
 
     atr_full = pd.Series(np.nan, index=frame.index, dtype=np.float64)
@@ -227,6 +267,17 @@ def _range_ratio_series(frame: pd.DataFrame, window: int) -> pd.Series:
     return bar_range / median_prev.where(median_prev > _EPS)
 
 
+def _volume_ratio_series(frame: pd.DataFrame, window: int = 20) -> pd.Series:
+    """Отношение объёма свечи к медиане объёмов предыдущих N свечей (v2-активность)."""
+    volume = _numeric_column(frame, "volume")
+    volume = volume.where(volume >= 0)
+    lookback = max(5, int(window))
+    median_prev = volume.shift(1).rolling(
+        lookback, min_periods=min(5, lookback)
+    ).median()
+    return volume / median_prev.where(median_prev > _EPS)
+
+
 def _multi_bar_series(
     frame: pd.DataFrame, delta_oi_pct: pd.Series, params: RegimeParams
 ) -> tuple[pd.Series, pd.Series, pd.Series, pd.Series]:
@@ -235,8 +286,13 @@ def _multi_bar_series(
     fut_delta = _numeric_column(frame, "fut_delta")
     multi_doi = delta_oi_pct.rolling(k, min_periods=k).sum()
     multi_delta = fut_delta.rolling(k, min_periods=k).sum()
-    z_multi_doi, _ = _rolling_robust_z(multi_doi, params.z_window, shift=k)
-    z_multi_delta, _ = _rolling_robust_z(multi_delta, params.z_window, shift=k)
+    floor_frac = max(0.0, float(getattr(params, "z_scale_floor_frac", 0.0)))
+    z_multi_doi, _ = _rolling_robust_z(
+        multi_doi, params.z_window, shift=k, floor_frac=floor_frac
+    )
+    z_multi_delta, _ = _rolling_robust_z(
+        multi_delta, params.z_window, shift=k, floor_frac=floor_frac
+    )
     return multi_doi, multi_delta, z_multi_doi, z_multi_delta
 
 
@@ -300,6 +356,75 @@ def _multi_bar_persistence(
     return result
 
 
+_BUILD_DIRECTION = {"LONG_BUILD": 1, "SHORT_BUILD": -1}
+
+
+def _build_extreme_bar(bar: CandleBar, key: str) -> bool:
+    """Экстремальный бар набора того же направления (S+ для шортов, L+ для лонгов)."""
+    return bool(bar.is_anomaly and bar.regime_key == key)
+
+
+def _price_stops_against_delta(bar: CandleBar, direction: int, params: RegimeParams) -> bool:
+    """Явная остановка цены против знака сильной дельты (поглощение без тега)."""
+    z_fut = bar.z_fut_delta
+    if z_fut is None or _sign(z_fut) != direction:
+        return False
+    if abs(z_fut) < params.absorption_min_z_delta:
+        return False
+    if direction > 0:
+        if bar.close <= bar.open:
+            return True
+        bar_range = bar.high - bar.low
+        return (
+            bar_range > _EPS
+            and (bar.close - bar.low) / bar_range < params.absorption_close_ratio
+        )
+    if bar.close >= bar.open:
+        return True
+    bar_range = bar.high - bar.low
+    return (
+        bar_range > _EPS
+        and (bar.close - bar.low) / bar_range > (1.0 - params.absorption_close_ratio)
+    )
+
+
+def _zone_climax_bar(bar: CandleBar, key: str, direction: int, params: RegimeParams) -> bool:
+    """Кульминация: экстремальный бар набора, поглощение или остановка цены против дельты."""
+    if _build_extreme_bar(bar, key):
+        return True
+    trap_side = "LONG_TRAP" if direction > 0 else "SHORT_TRAP"
+    if bar.is_absorption and bar.absorption_side == trap_side:
+        return True
+    return _price_stops_against_delta(bar, direction, params)
+
+
+def _classify_zone_subtype(
+    segment: list[CandleBar], key: str, params: RegimeParams
+) -> str | None:
+    """Классифицирует подтип зоны набора: flat / initiative / climax.
+
+    Для зон закрытия (LONG_CLOSE / SHORT_CLOSE) подтип не определяется.
+    Приоритет — ``climax`` (последние 1–2 бара зоны), затем ``initiative``
+    (первые 1–2 бара), иначе ``flat``. Для коротких зон (1–2 бара) «начало»
+    и «конец» не перекрываются: первый бар — начало, последний — конец.
+    """
+    direction = _BUILD_DIRECTION.get(key)
+    if direction is None or not segment:
+        return None
+    count = len(segment)
+    if count <= 2:
+        head = segment[:1]
+        tail = segment[-1:]
+    else:
+        head = segment[:2]
+        tail = segment[-2:]
+    if any(_zone_climax_bar(bar, key, direction, params) for bar in tail):
+        return "climax"
+    if any(_build_extreme_bar(bar, key) for bar in head):
+        return "initiative"
+    return "flat"
+
+
 def _multi_bar_zones(
     bars: list[CandleBar], visible_offset: int, params: RegimeParams
 ) -> list[MultiBarZone]:
@@ -357,6 +482,7 @@ def _multi_bar_zones(
                 peak_z_delta=float(peak_z_delta),
                 price_low=float(min(bar.low for bar in segment)),
                 price_high=float(max(bar.high for bar in segment)),
+                subtype=_classify_zone_subtype(segment, key, params),
             )
         )
     return zones
@@ -416,6 +542,146 @@ def _absorption(
     return False, None, None
 
 
+def _absorption_activity_ok(
+    z_doi: float | None, vol_ratio: float | None, params: RegimeParams
+) -> bool:
+    """Подтверждение активностью для v2: экстремальный ΔOI или объём выше медианы."""
+    z_ok = (
+        z_doi is not None
+        and np.isfinite(z_doi)
+        and abs(z_doi) >= 0.5 * params.threshold_oi
+    )
+    vol_ok = vol_ratio is not None and np.isfinite(vol_ratio) and vol_ratio >= 0.8
+    return bool(z_ok or vol_ok)
+
+
+def _absorption_v2(
+    bar_open: float,
+    bar_close: float,
+    bar_high: float,
+    bar_low: float,
+    z_fut: float | None,
+    z_doi: float | None,
+    range_atr: float | None,
+    atr14: float | None,
+    regime_key: str | None,
+    params: RegimeParams,
+    *,
+    vol_ratio: float | None = None,
+    is_live: bool = False,
+    prev_open: float | None = None,
+    prev_close: float | None = None,
+    prev_live: bool = True,
+    delta2: float | None = None,
+    z_delta2: float | None = None,
+    prev_z_fut: float | None = None,
+) -> tuple[bool, str | None, str | None]:
+    """Поглощение v2: ATR-нормировка усилия, 2-барное поглощение и фильтр активности.
+
+    Отличия от v1:
+    * «усилие без результата» считается как ``range / ATR ≤ absorption_effort_atr``
+      вместо сжатия к медианному диапазону;
+    * добавлено 2-барное поглощение (накопленная дельта + сжатый прогресс к ATR
+      либо возврат цены 2-й свечой против знака дельты);
+    * малообъёмные «пустые» бары без подтверждения ``|z_doi|`` или объёма отсекаются.
+    """
+    activity_ok = _absorption_activity_ok(z_doi, vol_ratio, params)
+    bar_range = bar_high - bar_low
+    close_pos = (bar_close - bar_low) / bar_range if bar_range > 0 else 0.5
+    effort_atr = float(params.absorption_effort_atr)
+    effort = (
+        range_atr is not None and np.isfinite(range_atr) and range_atr <= effort_atr
+    )
+
+    if activity_ok and z_fut is not None:
+        if z_fut >= params.absorption_min_z_delta:
+            reasons: list[str] = []
+            if bar_close <= bar_open:
+                reasons.append("медвежья свеча на позитивной дельте")
+            if close_pos < params.absorption_close_ratio:
+                reasons.append("закрытие в нижней трети")
+            if effort:
+                reasons.append(
+                    f"высокая дельта при сжатом диапазоне (≤ {effort_atr:.2f}× ATR)"
+                )
+            if reasons:
+                if regime_key == "SHORT_CLOSE":
+                    reasons.insert(0, "лимитное сопротивление при закрытии шортов")
+                return True, "LONG_TRAP", "; ".join(reasons)
+
+        if z_fut <= -params.absorption_min_z_delta:
+            reasons = []
+            if bar_close >= bar_open:
+                reasons.append("бычья свеча на негативной дельте")
+            if close_pos > (1.0 - params.absorption_close_ratio):
+                reasons.append("закрытие в верхней трети")
+            if effort:
+                reasons.append(
+                    f"высокая дельта при сжатом диапазоне (≤ {effort_atr:.2f}× ATR)"
+                )
+            if reasons:
+                if regime_key == "LONG_CLOSE":
+                    reasons.insert(0, "лимитная поддержка при закрытии лонгов")
+                return True, "SHORT_TRAP", "; ".join(reasons)
+
+    # ---- Многосвечное (2 бара) поглощение: актуально для 1h ----
+    if (
+        activity_ok
+        and not is_live
+        and not prev_live
+        and prev_open is not None
+        and prev_close is not None
+        and delta2 is not None
+        and np.isfinite(delta2)
+        and abs(delta2) > _EPS
+        and atr14 is not None
+        and np.isfinite(atr14)
+        and atr14 > _EPS
+    ):
+        direction = _sign(delta2)
+        z_delta2_ok = (
+            z_delta2 is not None
+            and np.isfinite(z_delta2)
+            and abs(z_delta2) >= params.absorption_min_z_delta
+            and _sign(z_delta2) == direction
+        )
+        current_ok = (
+            z_fut is not None
+            and np.isfinite(z_fut)
+            and abs(z_fut) >= params.absorption_min_z_delta
+            and _sign(z_fut) == direction
+        )
+        prev_ok = (
+            prev_z_fut is not None
+            and np.isfinite(prev_z_fut)
+            and abs(prev_z_fut) >= params.absorption_min_z_delta
+            and _sign(prev_z_fut) == direction
+        )
+        if z_delta2_ok or current_ok or prev_ok:
+            progress_atr = abs(bar_close - prev_open) / atr14
+            compressed = progress_atr <= effort_atr
+            returned = (
+                (bar_close - bar_open) * direction < -_EPS
+                or (bar_close - prev_close) * direction < -_EPS
+            )
+            if compressed or returned:
+                reasons = []
+                if compressed:
+                    reasons.append(
+                        f"2 бара: прогресс {progress_atr:.2f}× ATR ≤ {effort_atr:.2f}"
+                    )
+                if returned:
+                    reasons.append("2-я свеча вернула цену против дельты")
+                if direction > 0:
+                    if regime_key == "SHORT_CLOSE":
+                        reasons.insert(0, "лимитное сопротивление при закрытии шортов")
+                    return True, "LONG_TRAP", "; ".join(reasons)
+                if regime_key == "LONG_CLOSE":
+                    reasons.insert(0, "лимитная поддержка при закрытии лонгов")
+                return True, "SHORT_TRAP", "; ".join(reasons)
+
+    return False, None, None
+
 
 def _spot_status(
     z_spot: float | None,
@@ -459,8 +725,23 @@ def _spot_status(
 # ==================== УРОВНИ И СТАТИСТИКА ====================
 
 
-def _trap_levels(bars: list[CandleBar], params: RegimeParams) -> list[TrapLevel]:
-    """Строит уровни «застрявших» участников и отбрасывает уже снятые рынком."""
+def trap_level_candidates(
+    bars: list[CandleBar], params: RegimeParams
+) -> list[TrapLevel]:
+    """Строит ВСЕ уровни «застрявших» участников, включая митигированные.
+
+    Поиск снятия уровня (первый последующий close ниже low для SUPPORT или выше
+    high для RESISTANCE) выполняется через сегментные деревья минимума/максимума
+    по close за O(log n) на бар → итоговая сложность O(n log n) вместо O(n²).
+    Митигированные уровни помечаются ``is_mitigated=True`` и
+    ``mitigated_at_index`` — они нужны исторической статистике (без ошибки
+    выжившего), но не попадают в проекцию на графике.
+
+    Маппинг сторон (зафиксирован):
+    * ``LONG_BUILD`` → SUPPORT, ``SHORT_BUILD`` → RESISTANCE;
+    * ``SHORT_TRAP`` → SUPPORT (поглощение продавцов у поддержки),
+      ``LONG_TRAP`` → RESISTANCE (поглощение покупателей у сопротивления).
+    """
     levels: list[TrapLevel] = []
     if not bars:
         return levels
@@ -470,8 +751,51 @@ def _trap_levels(bars: list[CandleBar], params: RegimeParams) -> list[TrapLevel]
     if closed_last < 0:
         return levels
 
+    size = 1
+    while size <= closed_last:
+        size <<= 1
+    inf = float("inf")
+    min_tree = [inf] * (2 * size)
+    max_tree = [-inf] * (2 * size)
+    for pos in range(closed_last + 1):
+        close_value = float(bars[pos].close)
+        min_tree[size + pos] = close_value
+        max_tree[size + pos] = close_value
+    for node in range(size - 1, 0, -1):
+        left = node * 2
+        min_tree[node] = min(min_tree[left], min_tree[left + 1])
+        max_tree[node] = max(max_tree[left], max_tree[left + 1])
+
+    def _find_less(
+        node: int, nl: int, nr: int, ql: int, qr: int, threshold: float
+    ) -> int | None:
+        """Первый индекс в [ql; qr], где close < threshold (левосторонний приоритет)."""
+        if nr < ql or qr < nl or min_tree[node] >= threshold:
+            return None
+        if nl == nr:
+            return nl if nl <= closed_last and min_tree[node] < threshold else None
+        mid = (nl + nr) // 2
+        found = _find_less(node * 2, nl, mid, ql, qr, threshold)
+        if found is not None:
+            return found
+        return _find_less(node * 2 + 1, mid + 1, nr, ql, qr, threshold)
+
+    def _find_greater(
+        node: int, nl: int, nr: int, ql: int, qr: int, threshold: float
+    ) -> int | None:
+        """Первый индекс в [ql; qr], где close > threshold (левосторонний приоритет)."""
+        if nr < ql or qr < nl or max_tree[node] <= threshold:
+            return None
+        if nl == nr:
+            return nl if nl <= closed_last and max_tree[node] > threshold else None
+        mid = (nl + nr) // 2
+        found = _find_greater(node * 2, nl, mid, ql, qr, threshold)
+        if found is not None:
+            return found
+        return _find_greater(node * 2 + 1, mid + 1, nr, ql, qr, threshold)
+
     for index, bar in enumerate(bars):
-        if bar.is_live or bar.is_warmup:
+        if bar.is_live or bar.is_warmup or not bar.has_oi:
             continue
         strength = max(abs(bar.z_doi or 0.0), abs(bar.z_fut_delta or 0.0))
         side: str | None = None
@@ -501,23 +825,18 @@ def _trap_levels(bars: list[CandleBar], params: RegimeParams) -> list[TrapLevel]
             "ABSORPTION_RESISTANCE" if side == "RESISTANCE" else "ABSORPTION_SUPPORT"
         )
 
-        mitigated = False
-        end_index = closed_last
-        for follow in range(index + 1, closed_last + 1):
-            candidate = bars[follow]
-            if side == "SUPPORT" and candidate.close < bar.low:
-                mitigated, end_index = True, follow
-                break
-            if side == "RESISTANCE" and candidate.close > bar.high:
-                mitigated, end_index = True, follow
-                break
-        if mitigated:
-            continue
-
+        if side == "SUPPORT":
+            broken_at = _find_less(
+                1, 0, size - 1, index + 1, closed_last, float(bar.low)
+            )
+        else:
+            broken_at = _find_greater(
+                1, 0, size - 1, index + 1, closed_last, float(bar.high)
+            )
         levels.append(
             TrapLevel(
                 start_index=index,
-                end_index=end_index,
+                end_index=closed_last,
                 open_time_ms=bar.open_time_ms,
                 price_low=float(price_low),
                 price_high=float(price_high),
@@ -525,10 +844,27 @@ def _trap_levels(bars: list[CandleBar], params: RegimeParams) -> list[TrapLevel]
                 side=side,
                 regime_key=regime_key,
                 strength=float(strength),
-                is_mitigated=False,
+                is_mitigated=broken_at is not None,
+                mitigated_at_index=(int(broken_at) if broken_at is not None else None),
             )
         )
-    return levels[-_MAX_TRAP_LEVELS:]
+    return levels
+
+
+def _trap_levels(bars: list[CandleBar], params: RegimeParams) -> list[TrapLevel]:
+    """Актуальные (немитигированные) уровни ловушек для проекции на графике."""
+    candidates = trap_level_candidates(bars, params)
+    active = [level for level in candidates if not level.is_mitigated]
+    return active[-_MAX_TRAP_LEVELS:]
+
+
+def multi_bar_zones_all(
+    bars: list[CandleBar], params: RegimeParams
+) -> list[MultiBarZone]:
+    """Все непрерывные «М-бар» зоны по всей истории (индексы — от начала bars)."""
+    if not bars:
+        return []
+    return _multi_bar_zones(bars, 0, params)
 
 
 def _median_or_none(values: list[float]) -> float | None:
@@ -538,11 +874,33 @@ def _median_or_none(values: list[float]) -> float | None:
     return float(np.median(clean))
 
 
-def _outcome_stats(bars: list[CandleBar]) -> OutcomeStats:
-    """Медианная отработка событий по горизонтам без заглядывания в будущее."""
+def _outcome_horizons(params: RegimeParams) -> tuple[int, ...]:
+    """Горизонты статистики из параметров (с fallback на _OUTCOME_HORIZONS)."""
+    raw = getattr(params, "outcome_horizons", None) or _OUTCOME_HORIZONS
+    values: list[int] = []
+    for item in raw:
+        try:
+            horizon = int(item)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= horizon <= 100 and horizon not in values:
+            values.append(horizon)
+    if not values:
+        return _OUTCOME_HORIZONS
+    return tuple(sorted(values)[:6])
+
+
+def _outcome_stats(
+    bars: list[CandleBar], horizons: tuple[int, ...] | None = None
+) -> OutcomeStats:
+    """Медианная отработка событий по горизонтам без заглядывания в будущее.
+
+    Бары без OI (старше 30-дневного окна Binance OI) в статистику не попадают.
+    """
+    horizon_list = tuple(horizons) if horizons else _OUTCOME_HORIZONS
     groups: dict[str, list[int]] = {}
     for index, bar in enumerate(bars):
-        if bar.is_live or bar.is_warmup:
+        if bar.is_live or bar.is_warmup or not bar.has_oi:
             continue
         if bar.is_anomaly and bar.regime_key:
             groups.setdefault(bar.regime_key, []).append(index)
@@ -555,7 +913,7 @@ def _outcome_stats(bars: list[CandleBar]) -> OutcomeStats:
         if not positions:
             continue
         horizons: list[OutcomeHorizonRow] = []
-        for horizon in _OUTCOME_HORIZONS:
+        for horizon in horizon_list:
             mfe: list[float] = []
             mae: list[float] = []
             closes: list[float] = []
@@ -595,69 +953,154 @@ def _outcome_stats(bars: list[CandleBar]) -> OutcomeStats:
 # ==================== ОСНОВНОЙ РАСЧЁТ ====================
 
 
-def analyze_frame(
-    aligned: AlignedRegimeData,
+def coverage_from_bars(bars: list[CandleBar]) -> ArchiveCoverage:
+    """Покрытие OI-архива по рассчитанным закрытым барам."""
+    oi_values = [int(bar.open_time_ms) for bar in bars if not bar.is_live and bar.has_oi]
+    total_closed = sum(1 for bar in bars if not bar.is_live)
+    if not oi_values:
+        return ArchiveCoverage(None, None, 0, total_closed)
+    return ArchiveCoverage(min(oi_values), max(oi_values), len(oi_values), total_closed)
+
+
+def _compute_bars_full(
+    frame: pd.DataFrame,
+    active_exchanges: list[str],
     params: RegimeParams,
-    symbol: str,
     *,
     fetched_at_ms: int,
     step_ms: int,
-) -> RegimeBundle:
-    """Считает Z-score, режимы, теги и собирает видимый bundle."""
-    frame = aligned.frame
-    if frame is None or frame.empty:
-        raise RuntimeError("Нет данных для расчёта OI & Delta Regime")
-
-    active_exchanges: list[str] = list(aligned.active_exchanges or ["binance"])
+    atr_seed: float | None = None,
+) -> list[CandleBar]:
+    """Считает CandleBar по всем строкам выровненного кадра (без обрезки visible)."""
+    active_exchanges = list(active_exchanges or ["binance"])
     z_window = max(1, int(params.z_window))
+    floor_frac = max(0.0, float(getattr(params, "z_scale_floor_frac", 0.0)))
     delta_oi_total_s = _numeric_column(frame, "delta_oi_total")
     fut_delta_s = _numeric_column(frame, "fut_delta")
     delta_oi_pct_s = _delta_oi_pct_series(frame, active_exchanges)
-    atr_s, atr_prev_s = _atr14_context(frame)
+    atr_s, atr_prev_s = _atr14_context(frame, atr_seed)
 
     # Сила — по %ΔOI; если стартовый OI неизвестен, используем абсолютный ΔOI.
-    z_pct, warm_pct = _rolling_robust_z(delta_oi_pct_s, z_window)
-    z_abs, warm_abs = _rolling_robust_z(delta_oi_total_s, z_window)
+    z_pct, warm_pct = _rolling_robust_z(delta_oi_pct_s, z_window, floor_frac=floor_frac)
+    z_abs, warm_abs = _rolling_robust_z(delta_oi_total_s, z_window, floor_frac=floor_frac)
     z_doi = z_pct.where(delta_oi_pct_s.notna(), z_abs)
     warm_doi = warm_pct.where(delta_oi_pct_s.notna(), warm_abs).astype(bool)
-    z_fut, warm_fut = _rolling_robust_z(fut_delta_s, z_window)
-    z_spot, _warm_spot = _rolling_robust_z(_numeric_column(frame, "spot_delta"), z_window)
+    z_fut, warm_fut = _rolling_robust_z(fut_delta_s, z_window, floor_frac=floor_frac)
+    z_spot, _warm_spot = _rolling_robust_z(
+        _numeric_column(frame, "spot_delta"), z_window, floor_frac=floor_frac
+    )
     range_ratio_s = _range_ratio_series(frame, z_window)
     multi_doi_s, multi_delta_s, z_multi_doi_s, z_multi_delta_s = _multi_bar_series(
         frame, delta_oi_pct_s, params
     )
     multi_persist_s = _multi_bar_persistence(frame, multi_doi_s, multi_delta_s, params)
 
+    # ---- numpy-проекции вместо iterrows(): строки кадра читаются по позиции ----
+    row_count = len(frame)
+    timestamps = frame.index.to_numpy(dtype=np.int64)
+
+    use_absorption_v2 = (
+        str(getattr(params, "absorption_mode", "v1")).strip().lower() == "v2"
+    )
+    if use_absorption_v2:
+        vol_ratio_s = _volume_ratio_series(frame, 20)
+        fut_delta2_s = fut_delta_s.rolling(2, min_periods=2).sum()
+        z_delta2_s, _ = _rolling_robust_z(
+            fut_delta2_s, z_window, shift=2, floor_frac=floor_frac
+        )
+        vol_ratio_arr = vol_ratio_s.to_numpy(dtype=np.float64)
+        delta2_arr = fut_delta2_s.to_numpy(dtype=np.float64)
+        z_delta2_arr = z_delta2_s.to_numpy(dtype=np.float64)
+    else:
+        vol_ratio_arr = np.full(row_count, np.nan, dtype=np.float64)
+        delta2_arr = np.full(row_count, np.nan, dtype=np.float64)
+        z_delta2_arr = np.full(row_count, np.nan, dtype=np.float64)
+
+    def _frame_column(name: str) -> np.ndarray:
+        if name not in frame:
+            return np.full(row_count, np.nan, dtype=np.float64)
+        return pd.to_numeric(frame[name], errors="coerce").to_numpy(dtype=np.float64)
+
+    def _frame_bool(name: str) -> np.ndarray:
+        if name not in frame:
+            return np.zeros(row_count, dtype=bool)
+        return frame[name].astype(bool).to_numpy()
+
+    open_arr = _frame_column("open")
+    high_arr = _frame_column("high")
+    low_arr = _frame_column("low")
+    close_arr = _frame_column("close")
+    volume_arr = _frame_column("volume")
+    taker_arr = _frame_column("taker_buy")
+    fut_arr = _frame_column("fut_delta")
+    delta_total_arr = _frame_column("delta_oi_total")
+    spot_delta_arr = _frame_column("spot_delta")
+    spot_avail_arr = _frame_bool("spot_available")
+    live_arr = _frame_bool("is_live")
+    live_est_arr = _frame_bool("live_start_estimated")
+    close_time_arr = _frame_column("close_time_ms")
+    basis_arr = _frame_column("basis_pct")
+    funding_arr = _frame_column("funding_rate")
+    frame_pct_arr = _frame_column("delta_oi_pct") if "delta_oi_pct" in frame else None
+
+    z_doi_arr = z_doi.to_numpy(dtype=np.float64)
+    z_fut_arr = z_fut.to_numpy(dtype=np.float64)
+    z_spot_arr = z_spot.to_numpy(dtype=np.float64)
+    delta_pct_arr = delta_oi_pct_s.to_numpy(dtype=np.float64)
+    pct_valid_arr = delta_oi_pct_s.notna().to_numpy()
+    warm_doi_arr = warm_doi.to_numpy(dtype=bool)
+    warm_fut_arr = warm_fut.to_numpy(dtype=bool)
+    range_ratio_arr = range_ratio_s.to_numpy(dtype=np.float64)
+    atr_arr = atr_s.to_numpy(dtype=np.float64)
+    atr_prev_arr = atr_prev_s.to_numpy(dtype=np.float64)
+    multi_doi_arr = multi_doi_s.to_numpy(dtype=np.float64)
+    multi_delta_arr = multi_delta_s.to_numpy(dtype=np.float64)
+    z_multi_doi_arr = z_multi_doi_s.to_numpy(dtype=np.float64)
+    z_multi_delta_arr = z_multi_delta_s.to_numpy(dtype=np.float64)
+    multi_persist_arr = multi_persist_s.to_numpy(dtype=bool)
+    exchange_arrays: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {
+        ex: (
+            _frame_column(f"delta_oi_{ex}"),
+            _frame_column(f"oi_{ex}_start"),
+            _frame_column(f"oi_{ex}_end"),
+        )
+        for ex in active_exchanges
+    }
+
     bars_full: list[CandleBar] = []
     last_closed_atr: float | None = None
-    for ts, row in frame.iterrows():
-        open_time_ms = int(ts)
-        z_doi_val = _opt_float(z_doi.loc[ts])
-        z_fut_val = _opt_float(z_fut.loc[ts])
-        z_spot_val = _opt_float(z_spot.loc[ts])
-        delta_total = _opt_float(row.get("delta_oi_total"))
+    for pos in range(row_count):
+        ts = int(timestamps[pos])
+        z_doi_val = _opt_float(z_doi_arr[pos])
+        z_fut_val = _opt_float(z_fut_arr[pos])
+        z_spot_val = _opt_float(z_spot_arr[pos])
+        delta_total = _opt_float(delta_total_arr[pos])
         delta_by_exchange: dict[str, float] = {}
         oi_start_by_exchange: dict[str, float] = {}
         oi_end_by_exchange: dict[str, float] = {}
-        for ex in active_exchanges:
-            ex_delta = _opt_float(row.get(f"delta_oi_{ex}"))
+        for ex, (ex_delta_arr, ex_start_arr, ex_end_arr) in exchange_arrays.items():
+            ex_delta = _opt_float(ex_delta_arr[pos])
             if ex_delta is not None:
                 delta_by_exchange[ex] = ex_delta
-            ex_start = _opt_float(row.get(f"oi_{ex}_start"))
+            ex_start = _opt_float(ex_start_arr[pos])
             if ex_start is not None:
                 oi_start_by_exchange[ex] = ex_start
-            ex_end = _opt_float(row.get(f"oi_{ex}_end"))
+            ex_end = _opt_float(ex_end_arr[pos])
             if ex_end is not None:
                 oi_end_by_exchange[ex] = ex_end
-        delta_pct = _opt_float(row.get("delta_oi_pct")) if "delta_oi_pct" in row else None
+        delta_pct = _opt_float(frame_pct_arr[pos]) if frame_pct_arr is not None else None
         if delta_pct is None:
-            delta_pct = _opt_float(delta_oi_pct_s.loc[ts])
-        spot_delta = _opt_float(row.get("spot_delta"))
-        spot_available = bool(row.get("spot_available", False)) and spot_delta is not None
-        is_live = bool(row.get("is_live", False))
-        is_warmup = bool(warm_doi.loc[ts] or warm_fut.loc[ts])
-        fut_delta = _opt_float(row.get("fut_delta"))
-        range_ratio = _opt_float(range_ratio_s.loc[ts])
+            delta_pct = _opt_float(delta_pct_arr[pos])
+        spot_delta = _opt_float(spot_delta_arr[pos])
+        spot_available = bool(spot_avail_arr[pos]) and spot_delta is not None
+        is_live = bool(live_arr[pos])
+        is_warmup = bool(warm_doi_arr[pos] or warm_fut_arr[pos])
+        fut_delta = _opt_float(fut_arr[pos])
+        range_ratio = _opt_float(range_ratio_arr[pos])
+        # Шкала, в которой посчитан z_doi: %ΔOI или абсолютный ΔOI (fallback).
+        z_doi_source: str | None = None
+        if z_doi_val is not None:
+            z_doi_source = "pct" if bool(pct_valid_arr[pos]) else "abs"
 
         regime_key: str | None = None
         regime_label: str | None = None
@@ -695,20 +1138,64 @@ def analyze_frame(
             if regime_key is not None:
                 regime_label, marker, color = REGIME_META[regime_key]
 
-        bar_open = float(row["open"])
-        bar_high = float(row["high"])
-        bar_low = float(row["low"])
-        bar_close = float(row["close"])
-        is_absorption, absorption_side, absorption_reason = _absorption(
-            bar_open,
-            bar_close,
-            bar_high,
-            bar_low,
-            z_fut_val,
-            range_ratio,
-            regime_key,
-            params,
+        bar_open = float(open_arr[pos])
+        bar_high = float(high_arr[pos])
+        bar_low = float(low_arr[pos])
+        bar_close = float(close_arr[pos])
+
+        # ---- Wilder ATR(14): по закрытым свечам, LIVE наследует последний ATR ----
+        bar_range = max(0.0, bar_high - bar_low)
+        atr14_val: float | None
+        range_atr_val: float | None = None
+        if is_live:
+            atr14_val = last_closed_atr
+            if atr14_val is not None and atr14_val > _EPS:
+                range_atr_val = bar_range / atr14_val
+        else:
+            atr14_val = _opt_float(atr_arr[pos])
+            prev_atr_val = _opt_float(atr_prev_arr[pos])
+            if prev_atr_val is not None and prev_atr_val > _EPS:
+                range_atr_val = bar_range / prev_atr_val
+            if atr14_val is not None:
+                last_closed_atr = atr14_val
+        atr14_pct_val = (
+            atr14_val / bar_close * 100.0
+            if atr14_val is not None and bar_close > _EPS
+            else None
         )
+
+        if use_absorption_v2:
+            is_absorption, absorption_side, absorption_reason = _absorption_v2(
+                bar_open,
+                bar_close,
+                bar_high,
+                bar_low,
+                z_fut_val,
+                z_doi_val,
+                range_atr_val,
+                atr14_val,
+                regime_key,
+                params,
+                vol_ratio=_opt_float(vol_ratio_arr[pos]),
+                is_live=is_live,
+                prev_open=_opt_float(open_arr[pos - 1]) if pos > 0 else None,
+                prev_close=_opt_float(close_arr[pos - 1]) if pos > 0 else None,
+                prev_live=bool(live_arr[pos - 1]) if pos > 0 else True,
+                delta2=_opt_float(delta2_arr[pos]),
+                z_delta2=_opt_float(z_delta2_arr[pos]),
+                prev_z_fut=_opt_float(z_fut_arr[pos - 1]) if pos > 0 else None,
+            )
+        else:
+            is_absorption, absorption_side, absorption_reason = _absorption(
+                bar_open,
+                bar_close,
+                bar_high,
+                bar_low,
+                z_fut_val,
+                range_ratio,
+                regime_key,
+                params,
+            )
         spot_status = _spot_status(
             z_spot_val, z_fut_val, z_doi_val, spot_available, params
         )
@@ -728,37 +1215,16 @@ def analyze_frame(
                     dominant_share >= threshold and abs_values[dominant_exchange] > _EPS
                 )
 
-        # ---- Wilder ATR(14): по закрытым свечам, LIVE наследует последний ATR ----
-        bar_range = max(0.0, bar_high - bar_low)
-        atr14_val: float | None
-        range_atr_val: float | None = None
-        if is_live:
-            atr14_val = last_closed_atr
-            if atr14_val is not None and atr14_val > _EPS:
-                range_atr_val = bar_range / atr14_val
-        else:
-            atr14_val = _opt_float(atr_s.loc[ts])
-            prev_atr_val = _opt_float(atr_prev_s.loc[ts])
-            if prev_atr_val is not None and prev_atr_val > _EPS:
-                range_atr_val = bar_range / prev_atr_val
-            if atr14_val is not None:
-                last_closed_atr = atr14_val
-        atr14_pct_val = (
-            atr14_val / bar_close * 100.0
-            if atr14_val is not None and bar_close > _EPS
-            else None
-        )
-
         live_progress = 1.0
         if is_live:
             live_progress = _clamp01(
-                (int(fetched_at_ms) - open_time_ms) / max(1, step_ms)
+                (int(fetched_at_ms) - ts) / max(1, step_ms)
             )
 
-        multi_doi_val = _opt_float(multi_doi_s.loc[ts])
-        multi_delta_val = _opt_float(multi_delta_s.loc[ts])
-        z_multi_doi_val = _opt_float(z_multi_doi_s.loc[ts])
-        z_multi_delta_val = _opt_float(z_multi_delta_s.loc[ts])
+        multi_doi_val = _opt_float(multi_doi_arr[pos])
+        multi_delta_val = _opt_float(multi_delta_arr[pos])
+        z_multi_doi_val = _opt_float(z_multi_doi_arr[pos])
+        z_multi_delta_val = _opt_float(z_multi_delta_arr[pos])
         multi_regime_key: str | None = None
         if (
             multi_doi_val is not None
@@ -769,7 +1235,7 @@ def analyze_frame(
             and abs(z_multi_delta_val) >= params.multi_bar_threshold_delta
             and _sign(multi_doi_val) == _sign(z_multi_doi_val) != 0
             and _sign(multi_delta_val) == _sign(z_multi_delta_val) != 0
-            and bool(multi_persist_s.loc[ts])
+            and bool(multi_persist_arr[pos])
         ):
             if multi_delta_val > 0 and multi_doi_val > 0:
                 multi_regime_key = "LONG_BUILD"
@@ -780,22 +1246,27 @@ def analyze_frame(
             elif multi_delta_val < 0 and multi_doi_val > 0:
                 multi_regime_key = "SHORT_BUILD"
 
+        close_time_val = _opt_float(close_time_arr[pos])
         bars_full.append(
             CandleBar(
-                open_time_ms=open_time_ms,
-                close_time_ms=int(row.get("close_time_ms", open_time_ms + step_ms - 1)),
+                open_time_ms=ts,
+                close_time_ms=(
+                    int(close_time_val)
+                    if close_time_val is not None
+                    else ts + step_ms - 1
+                ),
                 open=bar_open,
                 high=bar_high,
                 low=bar_low,
                 close=bar_close,
-                volume_base=float(row["volume"]),
-                taker_buy_base=float(row["taker_buy"]),
+                volume_base=float(volume_arr[pos]),
+                taker_buy_base=float(taker_arr[pos]),
                 fut_delta=float(fut_delta or 0.0),
                 spot_available=spot_available,
                 spot_delta=spot_delta,
                 delta_oi_total=delta_total,
                 is_live=is_live,
-                live_start_estimated=bool(row.get("live_start_estimated", False)),
+                live_start_estimated=bool(live_est_arr[pos]),
                 is_warmup=is_warmup,
                 has_oi=delta_total is not None,
                 z_doi=z_doi_val,
@@ -822,17 +1293,73 @@ def analyze_frame(
                 is_standalone_absorption=bool(
                     is_absorption and not is_anomaly and not is_warmup
                 ),
-                basis_pct=_opt_float(row.get("basis_pct")),
-                funding_rate=_opt_float(row.get("funding_rate")),
+                basis_pct=_opt_float(basis_arr[pos]),
+                funding_rate=_opt_float(funding_arr[pos]),
                 multi_regime_key=multi_regime_key,
                 z_multi_doi=z_multi_doi_val,
                 z_multi_delta=z_multi_delta_val,
                 atr14=atr14_val,
                 atr14_pct=atr14_pct_val,
                 range_atr=range_atr_val,
+                z_doi_source=z_doi_source,
             )
         )
 
+    return bars_full
+
+
+def analyze_frame(
+    aligned: AlignedRegimeData,
+    params: RegimeParams,
+    symbol: str,
+    *,
+    fetched_at_ms: int,
+    step_ms: int,
+) -> RegimeBundle:
+    """Считает Z-score, режимы, теги и собирает видимый bundle."""
+    frame = aligned.frame
+    if frame is None or frame.empty:
+        raise RuntimeError("Нет данных для расчёта OI & Delta Regime")
+    active_exchanges: list[str] = list(aligned.active_exchanges or ["binance"])
+    bars_full = _compute_bars_full(
+        frame,
+        active_exchanges,
+        params,
+        fetched_at_ms=fetched_at_ms,
+        step_ms=step_ms,
+    )
+    return _assemble_bundle(
+        bars_full,
+        aligned,
+        params,
+        symbol,
+        fetched_at_ms=fetched_at_ms,
+        step_ms=step_ms,
+    )
+
+
+def _assemble_bundle(
+    bars_full: list[CandleBar],
+    aligned: AlignedRegimeData,
+    params: RegimeParams,
+    symbol: str,
+    *,
+    fetched_at_ms: int,
+    step_ms: int,
+    outcome_stats: OutcomeStats | None = None,
+    setup_stats: SetupStats | None = None,
+    archive_coverage: ArchiveCoverage | None = None,
+    cache_hit: bool = False,
+) -> RegimeBundle:
+    """Собирает видимый хвост графика, события, зоны и статистику из bars_full."""
+    active_exchanges: list[str] = list(aligned.active_exchanges or ["binance"])
+    horizons = _outcome_horizons(params)
+    if outcome_stats is None:
+        outcome_stats = _outcome_stats(bars_full, horizons)
+    if setup_stats is None:
+        setup_stats = compute_setup_stats(bars_full, params, horizons)
+    if archive_coverage is None:
+        archive_coverage = coverage_from_bars(bars_full)
     visible = bars_full[-max(1, int(params.visible_bars)) :]
     multi_zones = _multi_bar_zones(
         bars_full, len(bars_full) - len(visible), params
@@ -924,8 +1451,11 @@ def analyze_frame(
         live_open_time_ms=live_open,
         trap_levels=_trap_levels(visible, params),
         multi_zones=multi_zones,
-        outcome_stats=_outcome_stats(visible),
+        outcome_stats=outcome_stats,
         oi_unavailable_before_index=oi_unavailable_before,
+        setup_stats=setup_stats,
+        archive_coverage=archive_coverage,
+        analytics_cache_hit=bool(cache_hit),
     )
 
 

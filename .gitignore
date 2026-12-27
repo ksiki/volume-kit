@@ -2,6 +2,7 @@ old_versions
 .env
 .venv
 app/data_cache
+app/data_store
 app/web_profile
 app/config.json
 app/proxies.json
@@ -11,6 +12,9 @@ proxies.json.*
 app/logs/
 assets/icon.ico
 __pycache__
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

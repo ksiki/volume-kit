@@ -396,10 +396,14 @@ class SettingsPage(QWidget):
         self._oi_tf_combo.addItems(["5m", "15m", "1h", "4h"])
 
         self._oi_z_window = QSpinBox()
-        self._oi_z_window.setRange(15, 200)
+        self._oi_z_window.setRange(15, 400)
 
         self._oi_visible = QSpinBox()
-        self._oi_visible.setRange(60, 400)
+        self._oi_visible.setRange(200, 3000)
+        self._oi_visible.setSingleStep(100)
+        self._oi_visible.setToolTip(
+            "Глубина графика: сколько последних закрытых баров загружать и показывать"
+        )
 
         self._oi_refresh = QSpinBox()
         self._oi_refresh.setRange(0, 120)
@@ -419,7 +423,7 @@ class SettingsPage(QWidget):
 
         instrument_form.addRow("ТФ по умолчанию (OI_DEFAULT_TIMEFRAME):", self._oi_tf_combo)
         instrument_form.addRow("Окно Z-score (OI_Z_WINDOW):", self._oi_z_window)
-        instrument_form.addRow("Видимых баров (OI_VISIBLE_BARS):", self._oi_visible)
+        instrument_form.addRow("Глубина графика, баров (OI_VISIBLE_BARS):", self._oi_visible)
         instrument_form.addRow("Автообновление (OI_REFRESH_SEC):", self._oi_refresh)
         instrument_form.addRow("", exchanges_holder)
 
@@ -494,9 +498,109 @@ class SettingsPage(QWidget):
             self._oi_spot_dead_extreme,
         )
 
+        # ---- Расширенные параметры расчёта (ранее были зашиты в коде движка) ----
+        advanced_form = QFormLayout()
+        advanced_form.setSpacing(9)
+        advanced_form.setLabelAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+
+        self._oi_multi_window = QSpinBox()
+        self._oi_multi_window.setRange(2, 12)
+
+        self._oi_multi_toi = QDoubleSpinBox()
+        self._oi_multi_toi.setRange(0.5, 6.0)
+        self._oi_multi_toi.setDecimals(2)
+        self._oi_multi_toi.setSingleStep(0.1)
+
+        self._oi_multi_tdelta = QDoubleSpinBox()
+        self._oi_multi_tdelta.setRange(0.5, 6.0)
+        self._oi_multi_tdelta.setDecimals(2)
+        self._oi_multi_tdelta.setSingleStep(0.1)
+
+        self._oi_trap_min_z = QDoubleSpinBox()
+        self._oi_trap_min_z.setRange(0.5, 6.0)
+        self._oi_trap_min_z.setDecimals(2)
+        self._oi_trap_min_z.setSingleStep(0.1)
+
+        self._oi_effort_ratio = QDoubleSpinBox()
+        self._oi_effort_ratio.setRange(0.2, 1.5)
+        self._oi_effort_ratio.setDecimals(2)
+        self._oi_effort_ratio.setSingleStep(0.05)
+
+        self._oi_absorption_mode = QComboBox()
+        prepare_combo_box(self._oi_absorption_mode)
+        self._oi_absorption_mode.addItem(
+            "v1 — односвечная (медианный диапазон)", "v1"
+        )
+        self._oi_absorption_mode.addItem(
+            "v2 — ATR-нормировка + 2 бара", "v2"
+        )
+        self._oi_absorption_mode.setToolTip(
+            "Режим расчёта поглощения: v1 — прежняя формула; v2 — ATR-нормировка "
+            "усилия, 2-барное поглощение и фильтр активности"
+        )
+
+        self._oi_absorption_effort_atr = QDoubleSpinBox()
+        self._oi_absorption_effort_atr.setRange(0.2, 2.5)
+        self._oi_absorption_effort_atr.setDecimals(2)
+        self._oi_absorption_effort_atr.setSingleStep(0.05)
+        self._oi_absorption_effort_atr.setToolTip(
+            "Порог «усилие без результата» для v2: range / ATR ≤ порог"
+        )
+
+        self._oi_z_floor = QDoubleSpinBox()
+        self._oi_z_floor.setRange(0.0, 1.0)
+        self._oi_z_floor.setDecimals(2)
+        self._oi_z_floor.setSingleStep(0.05)
+        self._oi_z_floor.setToolTip(
+            "MAD floor для robust Z: scale = max(MAD/0.6745, floor * mean(|Δ|)); "
+            "0 — выключен (legacy MeanAD-fallback)"
+        )
+
+        self._oi_outcome_horizons = QLineEdit()
+        self._oi_outcome_horizons.setPlaceholderText("3,6,12")
+        self._oi_outcome_horizons.setToolTip(
+            "Горизонты статистики отработки через запятую (1…100, не более 6 значений)"
+        )
+
+        advanced_form.addRow(
+            "Окно мульти-бара, баров (OI_MULTI_BAR_WINDOW):", self._oi_multi_window
+        )
+        advanced_form.addRow(
+            "Порог Z OI мульти-бара (OI_MULTI_BAR_THRESHOLD_OI):", self._oi_multi_toi
+        )
+        advanced_form.addRow(
+            "Порог Z Δ мульти-бара (OI_MULTI_BAR_THRESHOLD_DELTA):",
+            self._oi_multi_tdelta,
+        )
+        advanced_form.addRow(
+            "Мин. Z уровня ловушки (OI_TRAP_LEVEL_MIN_Z):", self._oi_trap_min_z
+        )
+        advanced_form.addRow(
+            "Сжатие диапазона поглощения (OI_ABSORPTION_EFFORT_RANGE_RATIO):",
+            self._oi_effort_ratio,
+        )
+        advanced_form.addRow(
+            "Режим поглощения (OI_ABSORPTION_MODE):",
+            self._oi_absorption_mode,
+        )
+        advanced_form.addRow(
+            "Сжатие диапазона к ATR (OI_ABSORPTION_EFFORT_ATR):",
+            self._oi_absorption_effort_atr,
+        )
+        advanced_form.addRow(
+            "MAD floor, доля mean|Δ| (OI_Z_SCALE_FLOOR_FRAC):", self._oi_z_floor
+        )
+        advanced_form.addRow(
+            "Горизонты статистики, бары (OI_OUTCOME_HORIZONS):",
+            self._oi_outcome_horizons,
+        )
+
         grid.addLayout(instrument_form, 0, 0)
         grid.addLayout(thresholds_form, 0, 1)
         grid.addLayout(spot_form, 1, 0, 1, 2)
+        grid.addLayout(advanced_form, 2, 0, 1, 2)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
         lay.addLayout(grid)
@@ -671,8 +775,38 @@ class SettingsPage(QWidget):
 
         self._oi_tf_combo.setCurrentText(str(cfg.get("OI_DEFAULT_TIMEFRAME", "1h")))
         self._oi_z_window.setValue(int(cfg.get("OI_Z_WINDOW", 60)))
-        self._oi_visible.setValue(int(cfg.get("OI_VISIBLE_BARS", 200)))
+        self._oi_visible.setValue(int(cfg.get("OI_VISIBLE_BARS", 600)))
         self._oi_refresh.setValue(int(cfg.get("OI_REFRESH_SEC", 60)))
+        self._oi_multi_window.setValue(int(cfg.get("OI_MULTI_BAR_WINDOW", 4)))
+        self._oi_multi_toi.setValue(float(cfg.get("OI_MULTI_BAR_THRESHOLD_OI", 2.2)))
+        self._oi_multi_tdelta.setValue(
+            float(cfg.get("OI_MULTI_BAR_THRESHOLD_DELTA", 1.8))
+        )
+        self._oi_trap_min_z.setValue(float(cfg.get("OI_TRAP_LEVEL_MIN_Z", 2.5)))
+        self._oi_effort_ratio.setValue(
+            float(cfg.get("OI_ABSORPTION_EFFORT_RANGE_RATIO", 0.75))
+        )
+        self._set_combo_data(
+            self._oi_absorption_mode, str(cfg.get("OI_ABSORPTION_MODE", "v1"))
+        )
+        self._oi_absorption_effort_atr.setValue(
+            float(cfg.get("OI_ABSORPTION_EFFORT_ATR", 0.90))
+        )
+        self._oi_z_floor.setValue(float(cfg.get("OI_Z_SCALE_FLOOR_FRAC", 0.15)))
+        horizons_raw = cfg.get("OI_OUTCOME_HORIZONS", [3, 6, 12])
+        if isinstance(horizons_raw, str):
+            horizons_text = horizons_raw
+        elif isinstance(horizons_raw, (list, tuple)):
+            parts: list[str] = []
+            for item in horizons_raw:
+                try:
+                    parts.append(str(int(item)))
+                except (TypeError, ValueError):
+                    continue
+            horizons_text = ",".join(parts)
+        else:
+            horizons_text = "3,6,12"
+        self._oi_outcome_horizons.setText(horizons_text or "3,6,12")
         self._oi_use_bybit.setChecked(bool(cfg.get("OI_USE_BYBIT", True)))
         self._oi_use_okx.setChecked(bool(cfg.get("OI_USE_OKX", True)))
         self._oi_threshold_oi.setValue(float(cfg.get("OI_THRESHOLD_OI", 2.0)))
@@ -794,6 +928,27 @@ class SettingsPage(QWidget):
 
         # Берём актуальный сырой конфиг, чтобы не затереть ключи, которых нет на форме
         # (например, UI-состояние тулбара OI & Delta Regime).
+        horizons: list[int] = []
+        for part in self._oi_outcome_horizons.text().replace(";", ",").split(","):
+            text = part.strip()
+            if not text:
+                continue
+            try:
+                value = int(text)
+            except ValueError as exc:
+                raise ValueError(
+                    f"OI_OUTCOME_HORIZONS: «{text}» не является целым числом"
+                ) from exc
+            if value < 1 or value > 100:
+                raise ValueError("OI_OUTCOME_HORIZONS: горизонты должны быть в диапазоне 1…100")
+            if value not in horizons:
+                horizons.append(value)
+        if not horizons:
+            horizons = [3, 6, 12]
+        if len(horizons) > 6:
+            raise ValueError("OI_OUTCOME_HORIZONS: допускается не более 6 горизонтов")
+        horizons.sort()
+
         cfg = self._config.load_raw()
         cfg.update({
             "SYMBOL": self._symbol_edit.text().strip().upper(),
@@ -823,6 +978,19 @@ class SettingsPage(QWidget):
             "OI_THRESHOLD_DELTA": round(self._oi_threshold_delta.value(), 2),
             "OI_ABSORPTION_CLOSE_RATIO": round(self._oi_absorption_ratio.value(), 2),
             "OI_ABSORPTION_MIN_Z_DELTA": round(self._oi_absorption_min_z.value(), 2),
+            "OI_ABSORPTION_EFFORT_RANGE_RATIO": round(self._oi_effort_ratio.value(), 2),
+            "OI_ABSORPTION_MODE": str(
+                self._oi_absorption_mode.currentData() or "v1"
+            ),
+            "OI_ABSORPTION_EFFORT_ATR": round(
+                self._oi_absorption_effort_atr.value(), 2
+            ),
+            "OI_MULTI_BAR_WINDOW": int(self._oi_multi_window.value()),
+            "OI_MULTI_BAR_THRESHOLD_OI": round(self._oi_multi_toi.value(), 2),
+            "OI_MULTI_BAR_THRESHOLD_DELTA": round(self._oi_multi_tdelta.value(), 2),
+            "OI_TRAP_LEVEL_MIN_Z": round(self._oi_trap_min_z.value(), 2),
+            "OI_Z_SCALE_FLOOR_FRAC": round(self._oi_z_floor.value(), 2),
+            "OI_OUTCOME_HORIZONS": horizons,
             "OI_SPOT_SYNC_MIN_Z": round(self._oi_spot_sync.value(), 2),
             "OI_SPOT_DIV_MIN_Z": round(self._oi_spot_div.value(), 2),
             "OI_SPOT_DEAD_MAX_Z": round(self._oi_spot_dead.value(), 2),

@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QWidget
 from app.core.tools import BaseTool, register_tool
 from app.tools.web.web_tool_page import WebToolPage
 
-COINGLASS_LIQ_URL = "https://www.coinglass.com/ru/LiquidationHeatMap/BTC?pair=Binance_BTCUSDT"
+COINGLASS_LIQ_URL = "https://www.coinglass.com/ru/LiquidationHeatMap/BTC?"
 COINGLASS_LIQ_CLASS = "liq-heatmap_chartPanel__5Sby3"
 
 

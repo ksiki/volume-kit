@@ -150,6 +150,16 @@ def cmd_build() -> int:
     return 0
 
 
+def cmd_test(extra_args: list[str]) -> int:
+    """Запускает постоянный набор автотестов: python -m pytest -q."""
+    python = _venv_python()
+    if python is None:
+        return 1
+    return subprocess.run(
+        [str(python), "-m", "pytest", "-q", *extra_args], cwd=ROOT
+    ).returncode
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dev",
@@ -165,6 +175,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     subparsers.add_parser("build", help="Собрать dist/VolumeKit/VolumeKit.exe")
+
+    test_parser = subparsers.add_parser(
+        "test", help="Запустить автотесты (python -m pytest -q)"
+    )
+    test_parser.add_argument(
+        "args",
+        nargs=argparse.REMAINDER,
+        help="Дополнительные аргументы pytest, например -k profiles",
+    )
     return parser
 
 
@@ -176,6 +195,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_run(list(args.args))
     if args.command == "build":
         return cmd_build()
+    if args.command == "test":
+        return cmd_test(list(args.args))
 
     parser.print_help()
     return 0

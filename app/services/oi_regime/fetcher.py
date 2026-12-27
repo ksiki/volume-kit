@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -20,9 +21,11 @@ from app.services.market_data.api_service import (
 )
 from app.services.market_data.api_utils import (
     BINANCE_FAPI,
+    BINANCE_KLINES_LIMIT,
     BINANCE_OI_LIMIT,
     BINANCE_OI_MAX_AGE_MS,
     BINANCE_SPOT,
+    BINANCE_SPOT_KLINES_LIMIT,
     BYBIT_API,
     BYBIT_MAX_PAGES,
     BYBIT_OI_LIMIT,
@@ -56,6 +59,11 @@ _CANCEL_CB = Callable[[], bool] | None
 
 _BYBIT_TO_TF = {str(cfg["bybit"]): tf for tf, cfg in TIMEFRAMES.items()}
 _OKX_TO_TF = {str(cfg["okx"]): tf for tf, cfg in TIMEFRAMES.items()}
+
+
+def _closed_needed(params: RegimeParams) -> int:
+    """Сколько закрытых баров нужно загрузить: глубина графика + окно Z + запас."""
+    return max(1, int(params.visible_bars) + int(params.z_window) + 10)
 
 
 class RegimeFetchError(RuntimeError):
@@ -149,34 +157,104 @@ class OIRegimeFetcher:
     # ==================== KLINES ====================
 
     def _fetch_klines(
-        self, base_url: str, symbol: str, interval: str, limit: int
+        self,
+        base_url: str,
+        symbol: str,
+        interval: str,
+        limit: int,
+        now_ms: int | None = None,
+        step_ms: int | None = None,
     ) -> pd.DataFrame:
+        """Свечи Binance: одна страница ``latest`` или окно с пагинацией для глубины."""
         market = "spot" if base_url == BINANCE_SPOT else "futures"
-        return self._service.get_klines_latest(
+        page_limit = (
+            BINANCE_SPOT_KLINES_LIMIT if market == "spot" else BINANCE_KLINES_LIMIT
+        )
+        need = int(limit)
+        if need <= page_limit or now_ms is None or step_ms is None:
+            return self._service.get_klines_latest(
+                market,
+                symbol,
+                interval,
+                min(need, page_limit),
+                cancel_check=self._cancel_probe,
+            )
+        self._check_cancel()
+        start_ms = int(now_ms) - (need + 2) * int(step_ms)
+        max_pages = int(math.ceil((need + 2) / 1000.0)) + 1
+        frame = self._service.get_klines_window(
             market,
             symbol,
             interval,
-            int(limit),
+            start_ms,
+            int(now_ms),
+            limit_per_page=1000,
+            max_pages=max_pages,
             cancel_check=self._cancel_probe,
         )
+        return frame if frame is not None else pd.DataFrame()
 
     def _fetch_spot_klines(
-        self, symbol: str, interval: str, limit: int
+        self,
+        symbol: str,
+        interval: str,
+        limit: int,
+        now_ms: int | None = None,
+        step_ms: int | None = None,
     ) -> tuple[pd.DataFrame | None, str | None, str | None]:
         """Загружает спот-свечи с резолвингом пары через exchangeInfo."""
-        result = self._service.get_spot_klines(
-            symbol, interval, int(limit), cancel_check=self._cancel_probe
-        )
-        if result.frame is not None and not result.frame.empty:
-            if result.spot_symbol and result.spot_symbol != str(symbol).strip().upper():
+        need = int(limit)
+        if need <= BINANCE_SPOT_KLINES_LIMIT or now_ms is None or step_ms is None:
+            result = self._service.get_spot_klines(
+                symbol,
+                interval,
+                min(need, BINANCE_SPOT_KLINES_LIMIT),
+                cancel_check=self._cancel_probe,
+            )
+            if result.frame is not None and not result.frame.empty:
+                if result.spot_symbol and result.spot_symbol != str(symbol).strip().upper():
+                    log.info(
+                        "Binance Spot: для %s используется спотовый тикер %s",
+                        symbol,
+                        result.spot_symbol,
+                        extra={"tool": "OI Regime"},
+                    )
+                return result.frame, result.spot_symbol, None
+            return None, None, result.error
+        # Глубокая история: резолвим спотовый тикер и листаем окно по startTime.
+        try:
+            spot_symbol = self._service.resolve_spot_symbol(
+                symbol, cancel_check=self._cancel_probe
+            )
+            if not spot_symbol:
+                return None, None, "спотовая пара не найдена в exchangeInfo"
+            self._check_cancel()
+            start_ms = int(now_ms) - (need + 2) * int(step_ms)
+            max_pages = int(math.ceil((need + 2) / 1000.0)) + 1
+            frame = self._service.get_klines_window(
+                "spot",
+                spot_symbol,
+                interval,
+                start_ms,
+                int(now_ms),
+                limit_per_page=1000,
+                max_pages=max_pages,
+                cancel_check=self._cancel_probe,
+            )
+        except RegimeFetchCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 - спот необязателен
+            return None, None, str(exc)
+        if frame is not None and not frame.empty:
+            if spot_symbol != str(symbol).strip().upper():
                 log.info(
                     "Binance Spot: для %s используется спотовый тикер %s",
                     symbol,
-                    result.spot_symbol,
+                    spot_symbol,
                     extra={"tool": "OI Regime"},
                 )
-            return result.frame, result.spot_symbol, None
-        return None, None, result.error
+            return frame, spot_symbol, None
+        return None, None, "пустой ответ"
 
     # ==================== ДЕРИВАТИВНЫЙ КОНТЕКСТ ====================
 
@@ -385,9 +463,20 @@ class OIRegimeFetcher:
         return (first_new - last_closed) > 2 * step_ms
 
     def fetch_full(
-        self, symbol: str, params: RegimeParams, stage_cb: _STAGE_CB = None
+        self,
+        symbol: str,
+        params: RegimeParams,
+        stage_cb: _STAGE_CB = None,
+        *,
+        backfill_depth: int | None = None,
     ) -> RawRegimeData:
-        """Полная загрузка истории свечей, OI и текущих Live-значений."""
+        """Полная загрузка истории свечей, OI и текущих Live-значений.
+
+        ``backfill_depth`` (в барах) включает глубокий бэкфилл архива:
+        свечи/спот через окно с пагинацией, OI за доступные 30 дней и
+        funding/premium с пагинацией. Без него грузится обычная глубина
+        графика (``visible_bars + z_window + 10``).
+        """
         clean = str(symbol).strip().upper()
         if not clean:
             raise RegimeFetchError("Не задан тикер для OI Regime")
@@ -399,7 +488,9 @@ class OIRegimeFetcher:
         bybit_interval = str(cfg["bybit"])
         okx_period = str(cfg["okx"])
         now_ms = _now_ms()
-        closed_needed = max(1, int(params.visible_bars) + int(params.z_window) + 10)
+        closed_needed = _closed_needed(params)
+        depth = int(backfill_depth) if backfill_depth else 0
+        deep = depth > 0
         enabled_exchanges: tuple[str, ...] = ("binance",)
         if params.use_bybit:
             enabled_exchanges += ("bybit",)
@@ -408,27 +499,44 @@ class OIRegimeFetcher:
         okx_inst_id = to_okx_swap_inst_id(clean)
         warnings: list[str] = []
 
+        need = max(closed_needed + 2, depth)
         if stage_cb is not None:
-            stage_cb("Binance Futures klines...")
+            if deep:
+                stage_cb("Бэкфилл свечей…")
+            else:
+                stage_cb(
+                    "Binance Futures klines..."
+                    if need <= BINANCE_KLINES_LIMIT
+                    else f"Binance Futures klines: глубокая история ({need} бар)..."
+                )
         try:
-            fut = self._fetch_klines(BINANCE_FAPI, clean, tf, min(1500, closed_needed + 2))
+            fut = self._fetch_klines(BINANCE_FAPI, clean, tf, need, now_ms, step_ms)
         except Exception as exc:
             raise RegimeFetchError(f"Binance Futures klines: {exc}") from exc
         if fut.empty:
             raise RegimeFetchError(f"Binance Futures не вернул свечи для {clean} ({tf})")
 
-        desired_start = self._desired_start(fut, step_ms, now_ms, closed_needed)
+        if deep:
+            desired_start = max(now_ms - BINANCE_OI_MAX_AGE_MS + step_ms, 0)
+            oi_points = int(BINANCE_OI_MAX_AGE_MS // max(1, step_ms)) + 2
+        else:
+            desired_start = self._desired_start(fut, step_ms, now_ms, closed_needed)
+            oi_points = closed_needed + 2
 
         if stage_cb is not None:
-            stage_cb("Параллельная загрузка Spot / OI / деривативов...")
+            stage_cb(
+                "Бэкфилл OI (30д)…"
+                if deep
+                else "Параллельная загрузка Spot / OI / деривативов..."
+            )
         self._check_cancel()
         tasks: dict[str, Callable[[], object]] = {
-            "spot": lambda: self._fetch_spot_klines(clean, tf, min(1000, closed_needed + 2)),
+            "spot": lambda: self._fetch_spot_klines(clean, tf, need, now_ms, step_ms),
             "binance_oi": lambda: self._fetch_binance_oi(
-                clean, tf, closed_needed + 2, desired_start, now_ms, None
+                clean, tf, oi_points, desired_start, now_ms, None
             ),
             "live_binance_oi": lambda: self._fetch_binance_live_oi(clean),
-            "basis": lambda: self._fetch_basis_klines(clean, tf, min(1000, closed_needed + 2)),
+            "basis": lambda: self._fetch_basis_klines(clean, tf, min(3000, max(3, need))),
             "funding": lambda: self._fetch_funding_history(
                 clean, desired_start - step_ms, now_ms + step_ms
             ),
@@ -436,7 +544,7 @@ class OIRegimeFetcher:
         }
         if params.use_bybit:
             tasks["bybit_oi"] = lambda: self._fetch_bybit_oi(
-                clean, bybit_interval, closed_needed + 2, desired_start, None
+                clean, bybit_interval, oi_points, desired_start, None
             )
             tasks["live_bybit_oi"] = lambda: self._fetch_bybit_live_oi(clean)
         if params.use_okx:
@@ -452,7 +560,7 @@ class OIRegimeFetcher:
                 )
             else:
                 tasks["okx_oi"] = lambda: self._fetch_okx_oi(
-                    okx_inst_id, okx_period, closed_needed + 2, desired_start, None
+                    okx_inst_id, okx_period, oi_points, desired_start, None
                 )
                 tasks["live_okx_oi"] = lambda: self._fetch_okx_live_oi(okx_inst_id)
 
@@ -646,7 +754,7 @@ class OIRegimeFetcher:
         bybit_interval = str(cfg["bybit"])
         okx_period = str(cfg["okx"])
         now_ms = _now_ms()
-        closed_needed = max(1, int(params.visible_bars) + int(params.z_window) + 10)
+        closed_needed = _closed_needed(params)
         enabled_exchanges: tuple[str, ...] = ("binance",) + tuple(
             ex for ex in SECONDARY_EXCHANGES if getattr(params, f"use_{ex}", False)
         )
@@ -1048,13 +1156,25 @@ def _prepare_secondary_oi_grid(
 
 
 def align_raw(
-    raw: RawRegimeData, params: RegimeParams, now_ms: int | None = None
+    raw: RawRegimeData,
+    params: RegimeParams,
+    now_ms: int | None = None,
+    *,
+    closed_limit: int | None = None,
 ) -> AlignedRegimeData:
-    """Строит DataFrame свечей с OI-приростами [t; t+step] и дельтами."""
+    """Строит DataFrame свечей с OI-приростами [t; t+step] и дельтами.
+
+    ``closed_limit`` позволяет сохранить в выровненном кадре больше закрытых
+    баров, чем нужно для графика (например, при записи глубокого бэкфилла в
+    SQLite-архив). По умолчанию — ``visible_bars + z_window + 10``.
+    """
     now = _now_ms() if now_ms is None else int(now_ms)
     step_ms = int(raw.step_ms)
     warnings = list(raw.warnings)
-    closed_needed = max(1, int(params.visible_bars) + int(params.z_window) + 10)
+    closed_needed = _closed_needed(params)
+    keep_closed = (
+        int(closed_limit) if closed_limit is not None and int(closed_limit) > 0 else closed_needed
+    )
 
     fut = raw.fut_klines
     if fut is None or fut.empty:
@@ -1063,7 +1183,7 @@ def align_raw(
     fut = fut[~fut.index.duplicated(keep="last")].sort_index()
 
     is_closed = (fut.index.to_numpy(dtype=np.int64) + step_ms) <= now
-    closed = fut.loc[is_closed].tail(closed_needed)
+    closed = fut.loc[is_closed].tail(keep_closed)
     live_open = (now // step_ms) * step_ms
     live = fut.loc[[live_open]] if live_open in fut.index else None
     if live is not None and int(live.index[0]) in set(closed.index):

@@ -12,6 +12,9 @@ from app.core.paths import CONFIG_PATH
 # В JSON ключи словарей всегда строковые, а вместо бесконечности (inf) используется null
 DEFAULT_CONFIG: dict[str, Any] = {
     "SYMBOL": "BTCUSDT",
+    # Список отслеживаемых тикеров для быстрого переключения в топбаре.
+    # Полностью совместим с SYMBOL: текущий SYMBOL всегда присутствует в списке.
+    "WATCHLIST_SYMBOLS": ["BTCUSDT", "ETHUSDT", "SOLUSDT"],
     "SPOT_CLUSTERS": 15,
     "FUTURES_CLUSTERS": 30,
     "DAYS_BINANCE_4H": 120,
@@ -67,21 +70,45 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "OI_SPOT_DEAD_EXTREME_OI_Z": 2.5,
     "OI_USE_BYBIT": True,
     "OI_USE_OKX": True,
-    "OI_VISIBLE_BARS": 200,
+    "OI_VISIBLE_BARS": 600,
     "OI_REFRESH_SEC": 60,
     # OI & Delta Regime: состояние тулбара (единый источник правды для страницы настроек)
     "OI_ONLY_ABSORPTION": False,
-    "OI_HIDE_WEAK_NO_SPOT": False,
+    "OI_HIDE_WEAK_NO_SPOT": True,
+    "OI_HIDE_CLOSES": False,
     "OI_SHOW_Z_SUBPLOT": True,
     "OI_LIVE_ENABLED": True,
-    # Новые оверлеи графика (по умолчанию минимально навязчивы)
-    "OI_SHOW_MULTI_BAR": False,
-    "OI_SHOW_TRAP_LEVELS": False,
-    "OI_SHOW_SPOT_Z": False,
-    "OI_SHOW_STANDALONE_ABSORPTION": False,
+    # Авто-профили ТФ: окно Z-score и пресет порогов подставляются под таймфрейм.
+    # Ручные правки Окна/Порогов сохраняются как override только для текущего ТФ.
+    "OI_TF_AUTO_PROFILE": True,
+    "OI_TF_PROFILES": {
+        "5m": {"z_window": 288, "preset": "strict"},
+        "15m": {"z_window": 96, "preset": "standard"},
+        "1h": {"z_window": 72, "preset": "strict"},
+        "4h": {"z_window": 42, "preset": "standard"},
+    },
+    "OI_TF_PROFILE_OVERRIDES": {},
+    # Robust Z: MAD floor как доля от mean(|x|) окна (0 — выключен, поведение v1 с MeanAD-fallback)
+    "OI_Z_SCALE_FLOOR_FRAC": 0.15,
+    # Ранее зашитые в коде параметры расчёта (редактируются в «Настройках»)
+    "OI_MULTI_BAR_WINDOW": 4,
+    "OI_MULTI_BAR_THRESHOLD_OI": 2.2,
+    "OI_MULTI_BAR_THRESHOLD_DELTA": 1.8,
+    "OI_TRAP_LEVEL_MIN_Z": 2.5,
+    "OI_ABSORPTION_EFFORT_RANGE_RATIO": 0.75,
+    "OI_ABSORPTION_MODE": "v1",
+    "OI_ABSORPTION_EFFORT_ATR": 0.90,
+    "OI_OUTCOME_HORIZONS": [3, 6, 12],
+    # Оверлеи графика
+    "OI_SHOW_MULTI_BAR": True,
+    "OI_SHOW_TRAP_LEVELS": True,
+    "OI_SHOW_SPOT_Z": True,
+    "OI_SHOW_STANDALONE_ABSORPTION": True,
+    # Интенсивность мягких фоновых полос аномалий: "weak" | "medium" | "off"
+    "OI_ANOMALY_BG": "medium",
     # CVD & OI Flow
     "CVD_DEFAULT_TIMEFRAME": "1h",
-    "CVD_VISIBLE_BARS": 200,
+    "CVD_VISIBLE_BARS": 400,
     "CVD_REFRESH_SEC": 60,
     "CVD_CVD_MODE": "window",
     "CVD_PRICE_MODE": "candles",
@@ -163,6 +190,115 @@ def _parse_scale_rules(raw: list[list[Any]]) -> list[tuple[float, int]]:
     return rules
 
 
+_PRESET_KEYS: tuple[str, ...] = ("strict", "standard", "sensitive")
+_TF_KEYS: tuple[str, ...] = ("5m", "15m", "1h", "4h")
+
+
+@dataclass(frozen=True)
+class TfProfile:
+    """Авто-профиль таймфрейма: окно Z-score и ключ пресета порогов."""
+
+    z_window: int
+    preset: str
+
+
+def _parse_tf_profiles(raw: Any) -> dict[str, TfProfile]:
+    """Разбирает OI_TF_PROFILES с fallback на дефолты для отсутствующих/битых ТФ."""
+    defaults = DEFAULT_CONFIG["OI_TF_PROFILES"]
+    source: dict[str, Any] = raw if isinstance(raw, dict) else {}
+    merged: dict[str, Any] = dict(defaults)
+    for key, value in source.items():
+        tf = str(key).strip().lower()
+        if tf in _TF_KEYS and isinstance(value, dict):
+            merged[tf] = value
+    result: dict[str, TfProfile] = {}
+    for tf in _TF_KEYS:
+        item = merged.get(tf)
+        if not isinstance(item, dict):
+            item = defaults[tf]
+        preset = str(item.get("preset", "standard")).strip().lower()
+        if preset not in _PRESET_KEYS:
+            preset = "standard"
+        try:
+            window = int(_clamp(int(item.get("z_window", 60)), 15, 400))
+        except (TypeError, ValueError):
+            window = int(defaults[tf]["z_window"])
+        result[tf] = TfProfile(z_window=window, preset=preset)
+    return result
+
+
+_ANOMALY_BG_MODES: tuple[str, ...] = ("weak", "medium", "off")
+
+
+def _parse_watchlist(raw: Any, symbol: str) -> list[str]:
+    """Разбирает WATCHLIST_SYMBOLS: уникальные тикеры в верхнем регистре + текущий SYMBOL."""
+    items: list[Any]
+    if isinstance(raw, str):
+        items = [part.strip() for part in raw.replace(";", ",").split(",") if part.strip()]
+    elif isinstance(raw, (list, tuple)):
+        items = list(raw)
+    else:
+        items = list(DEFAULT_CONFIG["WATCHLIST_SYMBOLS"])
+    result: list[str] = []
+    for item in items:
+        clean = str(item).strip().upper()
+        if clean and clean not in result:
+            result.append(clean)
+    if symbol and symbol not in result:
+        result.insert(0, symbol)
+    if not result:
+        result = [symbol or "BTCUSDT"]
+    return result
+
+
+def _parse_tf_overrides(raw: Any) -> dict[str, dict[str, float]]:
+    """Разбирает OI_TF_PROFILE_OVERRIDES: ручные правки по ТФ (частичные)."""
+    result: dict[str, dict[str, float]] = {}
+    if not isinstance(raw, dict):
+        return result
+    for key, value in raw.items():
+        tf = str(key).strip().lower()
+        if tf not in _TF_KEYS or not isinstance(value, dict):
+            continue
+        clean: dict[str, float] = {}
+        if "z_window" in value:
+            try:
+                clean["z_window"] = float(int(_clamp(int(value["z_window"]), 15, 400)))
+            except (TypeError, ValueError):
+                pass
+        for name in ("threshold_oi", "threshold_delta"):
+            if name in value:
+                try:
+                    clean[name] = float(_clamp(float(value[name]), 0.5, 6.0))
+                except (TypeError, ValueError):
+                    pass
+        if clean:
+            result[tf] = clean
+    return result
+
+
+def parse_outcome_horizons(raw: Any) -> tuple[int, ...]:
+    """Приводит OI_OUTCOME_HORIZONS (список или строка «3,6,12») к кортежу int."""
+    default = tuple(int(v) for v in DEFAULT_CONFIG["OI_OUTCOME_HORIZONS"])
+    if isinstance(raw, str):
+        parts: list[Any] = [p.strip() for p in raw.replace(";", ",").split(",") if p.strip()]
+    elif isinstance(raw, (list, tuple)):
+        parts = list(raw)
+    else:
+        parts = list(default)
+    values: list[int] = []
+    for part in parts:
+        try:
+            number = int(part)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= number <= 100 and number not in values:
+            values.append(number)
+    if not values:
+        return default
+    return tuple(sorted(values)[:6])
+
+
 def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
     """Валидирует и приводит словарь настроек к каноническому виду для сохранения в JSON."""
     merged = copy.deepcopy(DEFAULT_CONFIG)
@@ -171,6 +307,11 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
     symbol = str(merged["SYMBOL"]).strip().upper()
     if not symbol:
         raise ValueError("Поле SYMBOL не может быть пустым")
+    watchlist = _parse_watchlist(merged.get("WATCHLIST_SYMBOLS"), symbol)
+
+    anomaly_bg = str(merged.get("OI_ANOMALY_BG", "medium")).strip().lower()
+    if anomaly_bg not in _ANOMALY_BG_MODES:
+        anomaly_bg = "medium"
 
     cluster_mode = str(merged["CLUSTER_MODE"]).strip().lower()
     if cluster_mode not in ("round", "floor"):
@@ -223,6 +364,7 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "SYMBOL": symbol,
+        "WATCHLIST_SYMBOLS": watchlist,
         "SPOT_CLUSTERS": max(1, int(merged["SPOT_CLUSTERS"])),
         "FUTURES_CLUSTERS": max(1, int(merged["FUTURES_CLUSTERS"])),
         "DAYS_BINANCE_4H": max(1, int(merged["DAYS_BINANCE_4H"])),
@@ -244,7 +386,7 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
         "CONSOLE_TOP_ROWS": max(0, int(merged["CONSOLE_TOP_ROWS"])),
         "SAVE_SORTED_CSV": bool(merged["SAVE_SORTED_CSV"]),
         "OI_DEFAULT_TIMEFRAME": oi_timeframe,
-        "OI_Z_WINDOW": int(_clamp(int(merged["OI_Z_WINDOW"]), 15, 200)),
+        "OI_Z_WINDOW": int(_clamp(int(merged["OI_Z_WINDOW"]), 15, 400)),
         "OI_THRESHOLD_OI": float(_clamp(float(merged["OI_THRESHOLD_OI"]), 0.5, 6.0)),
         "OI_THRESHOLD_DELTA": float(_clamp(float(merged["OI_THRESHOLD_DELTA"]), 0.5, 6.0)),
         "OI_ABSORPTION_CLOSE_RATIO": float(
@@ -261,18 +403,52 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
         ),
         "OI_USE_BYBIT": bool(merged["OI_USE_BYBIT"]),
         "OI_USE_OKX": bool(merged["OI_USE_OKX"]),
-        "OI_VISIBLE_BARS": int(_clamp(int(merged["OI_VISIBLE_BARS"]), 60, 400)),
+        "OI_VISIBLE_BARS": int(_clamp(int(merged["OI_VISIBLE_BARS"]), 200, 3000)),
         "OI_REFRESH_SEC": int(_clamp(int(merged["OI_REFRESH_SEC"]), 0, 120)),
         "OI_ONLY_ABSORPTION": bool(merged["OI_ONLY_ABSORPTION"]),
         "OI_HIDE_WEAK_NO_SPOT": bool(merged["OI_HIDE_WEAK_NO_SPOT"]),
+        "OI_HIDE_CLOSES": bool(merged["OI_HIDE_CLOSES"]),
         "OI_SHOW_Z_SUBPLOT": bool(merged["OI_SHOW_Z_SUBPLOT"]),
         "OI_LIVE_ENABLED": bool(merged["OI_LIVE_ENABLED"]),
+        "OI_TF_AUTO_PROFILE": bool(merged["OI_TF_AUTO_PROFILE"]),
+        "OI_TF_PROFILES": {
+            tf: {"z_window": profile.z_window, "preset": profile.preset}
+            for tf, profile in _parse_tf_profiles(merged["OI_TF_PROFILES"]).items()
+        },
+        "OI_TF_PROFILE_OVERRIDES": {
+            tf: dict(values)
+            for tf, values in _parse_tf_overrides(merged["OI_TF_PROFILE_OVERRIDES"]).items()
+        },
+        "OI_Z_SCALE_FLOOR_FRAC": float(
+            _clamp(float(merged["OI_Z_SCALE_FLOOR_FRAC"]), 0.0, 1.0)
+        ),
+        "OI_MULTI_BAR_WINDOW": int(_clamp(int(merged["OI_MULTI_BAR_WINDOW"]), 2, 12)),
+        "OI_MULTI_BAR_THRESHOLD_OI": float(
+            _clamp(float(merged["OI_MULTI_BAR_THRESHOLD_OI"]), 0.5, 6.0)
+        ),
+        "OI_MULTI_BAR_THRESHOLD_DELTA": float(
+            _clamp(float(merged["OI_MULTI_BAR_THRESHOLD_DELTA"]), 0.5, 6.0)
+        ),
+        "OI_TRAP_LEVEL_MIN_Z": float(_clamp(float(merged["OI_TRAP_LEVEL_MIN_Z"]), 0.5, 6.0)),
+        "OI_ABSORPTION_EFFORT_RANGE_RATIO": float(
+            _clamp(float(merged["OI_ABSORPTION_EFFORT_RANGE_RATIO"]), 0.2, 1.5)
+        ),
+        "OI_ABSORPTION_MODE": (
+            str(merged["OI_ABSORPTION_MODE"]).strip().lower()
+            if str(merged["OI_ABSORPTION_MODE"]).strip().lower() in ("v1", "v2")
+            else "v1"
+        ),
+        "OI_ABSORPTION_EFFORT_ATR": float(
+            _clamp(float(merged["OI_ABSORPTION_EFFORT_ATR"]), 0.2, 2.5)
+        ),
+        "OI_OUTCOME_HORIZONS": list(parse_outcome_horizons(merged["OI_OUTCOME_HORIZONS"])),
         "OI_SHOW_MULTI_BAR": bool(merged["OI_SHOW_MULTI_BAR"]),
         "OI_SHOW_TRAP_LEVELS": bool(merged["OI_SHOW_TRAP_LEVELS"]),
         "OI_SHOW_SPOT_Z": bool(merged["OI_SHOW_SPOT_Z"]),
         "OI_SHOW_STANDALONE_ABSORPTION": bool(
             merged["OI_SHOW_STANDALONE_ABSORPTION"]
         ),
+        "OI_ANOMALY_BG": anomaly_bg,
         "CVD_DEFAULT_TIMEFRAME": cvd_timeframe,
         "CVD_VISIBLE_BARS": int(_clamp(int(merged["CVD_VISIBLE_BARS"]), 60, 400)),
         "CVD_REFRESH_SEC": int(_clamp(int(merged["CVD_REFRESH_SEC"]), 0, 120)),
@@ -297,6 +473,7 @@ class AppSettings:
 
     config_path: Path
     symbol: str
+    watchlist_symbols: tuple[str, ...]
     spot_clusters: int
     futures_clusters: int
     days_binance_4h: int
@@ -333,12 +510,26 @@ class AppSettings:
     oi_refresh_sec: int
     oi_only_absorption: bool
     oi_hide_weak_no_spot: bool
+    oi_hide_closes: bool
     oi_show_z_subplot: bool
     oi_live_enabled: bool
+    oi_tf_auto_profile: bool
+    oi_tf_profiles: dict[str, TfProfile]
+    oi_tf_profile_overrides: dict[str, dict[str, float]]
+    oi_z_scale_floor_frac: float
+    oi_multi_bar_window: int
+    oi_multi_bar_threshold_oi: float
+    oi_multi_bar_threshold_delta: float
+    oi_trap_level_min_z: float
+    oi_absorption_effort_range_ratio: float
+    oi_absorption_mode: str
+    oi_absorption_effort_atr: float
+    oi_outcome_horizons: tuple[int, ...]
     oi_show_multi_bar: bool
     oi_show_trap_levels: bool
     oi_show_spot_z: bool
     oi_show_standalone_absorption: bool
+    oi_anomaly_bg: str
     cvd_default_timeframe: str
     cvd_visible_bars: int
     cvd_refresh_sec: int
@@ -359,9 +550,16 @@ class AppSettings:
         """Собирает снимок настроек из «сырого» словаря config.json."""
         merged = copy.deepcopy(DEFAULT_CONFIG)
         merged.update(cfg)
+        symbol_clean = str(merged["SYMBOL"]).strip().upper()
+        anomaly_bg = str(merged.get("OI_ANOMALY_BG", "medium")).strip().lower()
+        if anomaly_bg not in _ANOMALY_BG_MODES:
+            anomaly_bg = "medium"
         return cls(
             config_path=config_path,
-            symbol=str(merged["SYMBOL"]).strip().upper(),
+            symbol=symbol_clean,
+            watchlist_symbols=tuple(
+                _parse_watchlist(merged.get("WATCHLIST_SYMBOLS"), symbol_clean)
+            ),
             spot_clusters=int(merged["SPOT_CLUSTERS"]),
             futures_clusters=int(merged["FUTURES_CLUSTERS"]),
             days_binance_4h=int(merged["DAYS_BINANCE_4H"]),
@@ -394,18 +592,48 @@ class AppSettings:
             oi_spot_dead_extreme_oi_z=float(merged["OI_SPOT_DEAD_EXTREME_OI_Z"]),
             oi_use_bybit=bool(merged["OI_USE_BYBIT"]),
             oi_use_okx=bool(merged["OI_USE_OKX"]),
-            oi_visible_bars=int(merged["OI_VISIBLE_BARS"]),
+            oi_visible_bars=int(_clamp(int(merged["OI_VISIBLE_BARS"]), 200, 3000)),
             oi_refresh_sec=int(merged["OI_REFRESH_SEC"]),
             oi_only_absorption=bool(merged["OI_ONLY_ABSORPTION"]),
             oi_hide_weak_no_spot=bool(merged["OI_HIDE_WEAK_NO_SPOT"]),
+            oi_hide_closes=bool(merged["OI_HIDE_CLOSES"]),
             oi_show_z_subplot=bool(merged["OI_SHOW_Z_SUBPLOT"]),
             oi_live_enabled=bool(merged["OI_LIVE_ENABLED"]),
+            oi_tf_auto_profile=bool(merged["OI_TF_AUTO_PROFILE"]),
+            oi_tf_profiles=_parse_tf_profiles(merged["OI_TF_PROFILES"]),
+            oi_tf_profile_overrides=_parse_tf_overrides(merged["OI_TF_PROFILE_OVERRIDES"]),
+            oi_z_scale_floor_frac=float(
+                _clamp(float(merged["OI_Z_SCALE_FLOOR_FRAC"]), 0.0, 1.0)
+            ),
+            oi_multi_bar_window=int(_clamp(int(merged["OI_MULTI_BAR_WINDOW"]), 2, 12)),
+            oi_multi_bar_threshold_oi=float(
+                _clamp(float(merged["OI_MULTI_BAR_THRESHOLD_OI"]), 0.5, 6.0)
+            ),
+            oi_multi_bar_threshold_delta=float(
+                _clamp(float(merged["OI_MULTI_BAR_THRESHOLD_DELTA"]), 0.5, 6.0)
+            ),
+            oi_trap_level_min_z=float(
+                _clamp(float(merged["OI_TRAP_LEVEL_MIN_Z"]), 0.5, 6.0)
+            ),
+            oi_absorption_effort_range_ratio=float(
+                _clamp(float(merged["OI_ABSORPTION_EFFORT_RANGE_RATIO"]), 0.2, 1.5)
+            ),
+            oi_absorption_mode=(
+                str(merged["OI_ABSORPTION_MODE"]).strip().lower()
+                if str(merged["OI_ABSORPTION_MODE"]).strip().lower() in ("v1", "v2")
+                else "v1"
+            ),
+            oi_absorption_effort_atr=float(
+                _clamp(float(merged["OI_ABSORPTION_EFFORT_ATR"]), 0.2, 2.5)
+            ),
+            oi_outcome_horizons=parse_outcome_horizons(merged["OI_OUTCOME_HORIZONS"]),
             oi_show_multi_bar=bool(merged["OI_SHOW_MULTI_BAR"]),
             oi_show_trap_levels=bool(merged["OI_SHOW_TRAP_LEVELS"]),
             oi_show_spot_z=bool(merged["OI_SHOW_SPOT_Z"]),
             oi_show_standalone_absorption=bool(
                 merged["OI_SHOW_STANDALONE_ABSORPTION"]
             ),
+            oi_anomaly_bg=anomaly_bg,
             cvd_default_timeframe=str(merged["CVD_DEFAULT_TIMEFRAME"]).strip().lower(),
             cvd_visible_bars=int(merged["CVD_VISIBLE_BARS"]),
             cvd_refresh_sec=int(merged["CVD_REFRESH_SEC"]),

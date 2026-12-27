@@ -199,19 +199,28 @@ class MarketDataService:
         limit: int,
         *,
         cancel_check: CancelCheck = None,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
     ) -> pd.DataFrame:
         key = (
             "premium_index_klines",
             str(symbol).upper(),
             str(interval).lower(),
             int(limit),
+            start_ms,
+            end_ms,
             _bucket(BASIS_TTL),
         )
         return self._cache.get_or_compute(
             key,
             BASIS_TTL,
             lambda: self._client.get_premium_index_klines(
-                symbol, interval, limit, cancel_check=cancel_check
+                symbol,
+                interval,
+                limit,
+                cancel_check=cancel_check,
+                start_ms=start_ms,
+                end_ms=end_ms,
             ),
             cancel_check=cancel_check,
         )

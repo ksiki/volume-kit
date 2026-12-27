@@ -1,5 +1,10 @@
 {
   "SYMBOL": "BTCUSDT",
+  "WATCHLIST_SYMBOLS": [
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT"
+  ],
   "SPOT_CLUSTERS": 15,
   "FUTURES_CLUSTERS": 30,
   "DAYS_BINANCE_4H": 120,
@@ -70,7 +75,7 @@
   "CONSOLE_TOP_ROWS": 0,
   "SAVE_SORTED_CSV": false,
   "OI_DEFAULT_TIMEFRAME": "15m",
-  "OI_Z_WINDOW": 60,
+  "OI_Z_WINDOW": 96,
   "OI_THRESHOLD_OI": 2.5,
   "OI_THRESHOLD_DELTA": 2.0,
   "OI_ABSORPTION_CLOSE_RATIO": 0.35,
@@ -81,16 +86,57 @@
   "OI_SPOT_DEAD_EXTREME_OI_Z": 2.5,
   "OI_USE_BYBIT": true,
   "OI_USE_OKX": true,
-  "OI_VISIBLE_BARS": 200,
+  "OI_VISIBLE_BARS": 600,
   "OI_REFRESH_SEC": 60,
   "OI_ONLY_ABSORPTION": false,
   "OI_HIDE_WEAK_NO_SPOT": true,
+  "OI_HIDE_CLOSES": true,
   "OI_SHOW_Z_SUBPLOT": true,
   "OI_LIVE_ENABLED": true,
+  "OI_TF_AUTO_PROFILE": true,
+  "OI_TF_PROFILES": {
+    "5m": {
+      "z_window": 288,
+      "preset": "strict"
+    },
+    "15m": {
+      "z_window": 96,
+      "preset": "standard"
+    },
+    "1h": {
+      "z_window": 72,
+      "preset": "strict"
+    },
+    "4h": {
+      "z_window": 42,
+      "preset": "standard"
+    }
+  },
+  "OI_TF_PROFILE_OVERRIDES": {
+    "15m": {
+      "z_window": 96.0,
+      "threshold_oi": 2.5,
+      "threshold_delta": 2.0
+    }
+  },
+  "OI_Z_SCALE_FLOOR_FRAC": 0.15,
+  "OI_MULTI_BAR_WINDOW": 4,
+  "OI_MULTI_BAR_THRESHOLD_OI": 2.2,
+  "OI_MULTI_BAR_THRESHOLD_DELTA": 1.8,
+  "OI_TRAP_LEVEL_MIN_Z": 2.5,
+  "OI_ABSORPTION_EFFORT_RANGE_RATIO": 0.75,
+  "OI_ABSORPTION_MODE": "v1",
+  "OI_ABSORPTION_EFFORT_ATR": 0.9,
+  "OI_OUTCOME_HORIZONS": [
+    3,
+    6,
+    12
+  ],
   "OI_SHOW_MULTI_BAR": true,
   "OI_SHOW_TRAP_LEVELS": true,
   "OI_SHOW_SPOT_Z": true,
-  "OI_SHOW_STANDALONE_ABSORPTION": true,
+  "OI_SHOW_STANDALONE_ABSORPTION": false,
+  "OI_ANOMALY_BG": "medium",
   "CVD_DEFAULT_TIMEFRAME": "15m",
   "CVD_VISIBLE_BARS": 400,
   "CVD_REFRESH_SEC": 60,

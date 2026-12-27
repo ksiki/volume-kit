@@ -40,6 +40,9 @@ from app.tools.oi_regime.chart_widget import (
 from app.tools.oi_regime.labels import (
     ABSORPTION_MARK,
     LAYER_OPTIONS,
+    MULTI_SUBTYPE_DESCRIPTION,
+    MULTI_SUBTYPE_SHORT,
+    MULTI_SUBTYPE_TITLE,
     REGIME_COMPACT,
     REGIME_SHORT,
     SENSITIVITY_PRESETS,
@@ -529,6 +532,13 @@ QTabBar::tab:selected {{
             "результата» — высокая дельта при сжатом диапазоне свечи относительно медианы. "
             "На графике появляются янтарная пунктирная рамка и засечка у экстремума.",
         )
+        self._add_note(
+            absorption,
+            "Режимы расчёта (config.json / «Настройки»): OI_ABSORPTION_MODE = v1 — "
+            "прежняя односвечная формула с медианным диапазоном; v2 — ATR-нормировка "
+            "усилия (OI_ABSORPTION_EFFORT_ATR), 2-барное поглощение и фильтр активности "
+            "(малообъёмные бары без подтверждения |z_doi| отсекаются).",
+        )
 
         context = self._add_section(lay, "Контекст спота и бирж")
         self._add_row(
@@ -599,8 +609,23 @@ QTabBar::tab:selected {{
             "Верхняя полоса над графиком показывает планомерное накопление или разгрузку "
             "за серию последовательных свечей; persistence-фильтр отсекает эхо одиночного "
             "всплеска. При наведении на плашку или свечу внутри зоны подсвечивается ценовой "
-            "коридор, а в тултипе видны суммарные ΣΔOI и ΣΔ.",
+            "коридор, а в тултипе видны суммарные ΣΔOI и ΣΔ. На плашке зоны набора "
+            "(«Набор Л» / «Набор Ш») при достаточной ширине выводится краткая метка подтипа "
+            f"({MULTI_SUBTYPE_SHORT['initiative']} / {MULTI_SUBTYPE_SHORT['climax']} / "
+            f"{MULTI_SUBTYPE_SHORT['flat']}).",
         )
+        subtype_note = self._add_section(
+            lay, "Подтипы зон набора («М-бар +»)"
+        )
+        for key in ("initiative", "climax", "flat"):
+            self._add_row(
+                subtype_note,
+                _MiniPreview("metric", f"{MULTI_SUBTYPE_TITLE[key]}\n{MULTI_SUBTYPE_SHORT[key]}"),
+                f"{MULTI_SUBTYPE_TITLE[key]} · «{MULTI_SUBTYPE_SHORT[key]}»",
+                MULTI_SUBTYPE_DESCRIPTION[key][0].upper()
+                + MULTI_SUBTYPE_DESCRIPTION[key][1:]
+                + ". Для зон закрытия (LONG_CLOSE / SHORT_CLOSE) подтип не указывается.",
+            )
         self._add_row(
             card,
             _MiniPreview("trap"),
@@ -751,6 +776,32 @@ QTabBar::tab:selected {{
             "«Подграфик Z-score»",
             "Показывает или скрывает нижний подграфик Z ΔOI и Z FutΔ. Дорожка Z SpotΔ "
             "добавляется отдельным слоем.",
+        )
+        self._add_row(
+            filters,
+            _MiniPreview("metric", "−"),
+            "«Скрыть закрытия (−)»",
+            "Скрывает на графике и в ленте события и зоны закрытия позиций "
+            "(«-Лонг» / «-Шорт»). Наборы («+») и поглощения остаются.",
+        )
+        self._add_row(
+            filters,
+            _MiniPreview("metric", "Авто"),
+            "«Авто» (авто-профиль ТФ)",
+            "При включённом авто-профиле смена таймфрейма сама подставляет оптимальные "
+            "Окно и Пресет: 5m — 288/Строгий, 15m — 96/Стандарт, 1h — 72/Строгий, "
+            "4h — 42/Стандарт. Ручная правка Окна или Порогов записывает override только "
+            "для текущего ТФ; клик по «Авто» или «↺ Сброс» возвращает профиль.",
+        )
+        self._add_row(
+            filters,
+            _MiniPreview("metric", "Глуб."),
+            "«Глубина»",
+            "Сколько последних закрытых баров загружать и показывать (200…3000). "
+            "От глубины зависят окно статистики и уровни; бары старше 30-дневного окна "
+            "Binance OI отображаются без OI и в статистику не попадают. В тултипе шкала "
+            "Z-score ΔOI помечается «(абс. ΔOI)», если %ΔOI недоступен и использован "
+            "абсолютный прирост OI.",
         )
         layer_names = ", ".join(
             f"«{label}»" for _config_key, label in LAYER_OPTIONS.values()

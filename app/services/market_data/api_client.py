@@ -246,20 +246,9 @@ class MarketDataClient:
 
     # -------------------- ДЕРИВАТИВЫ --------------------
 
-    def get_premium_index_klines(
-        self,
-        symbol: str,
-        interval: str,
-        limit: int,
-        *,
-        cancel_check: CancelCheck = None,
-    ) -> pd.DataFrame:
-        """Исторический premium index (базис) Binance Futures в процентах."""
-        raw = self._get_json(
-            f"{BINANCE_FAPI}/fapi/v1/premiumIndexKlines",
-            {"symbol": symbol, "interval": interval, "limit": int(limit)},
-            cancel_check,
-        )
+    @staticmethod
+    def _parse_premium_index_klines(raw: object) -> pd.DataFrame:
+        """Разбирает ответ premiumIndexKlines в DataFrame с колонкой basis_pct."""
         if not isinstance(raw, list) or not raw:
             return pd.DataFrame()
         records: list[dict[str, float]] = []
@@ -280,6 +269,68 @@ class MarketDataClient:
         frame = pd.DataFrame(records).set_index("open_time_ms").sort_index()
         return frame[~frame.index.duplicated(keep="last")]
 
+    def get_premium_index_klines(
+        self,
+        symbol: str,
+        interval: str,
+        limit: int,
+        *,
+        cancel_check: CancelCheck = None,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
+    ) -> pd.DataFrame:
+        """Исторический premium index (базис) Binance Futures в процентах.
+
+        При ``limit > 1500`` или явных ``start_ms``/``end_ms`` листает историю
+        страницами по ``startTime``/``endTime``, чтобы на глубоком бэкфилле не
+        оставалось пустых ``None`` в колонке базиса.
+        """
+        page_size = 1000
+        limit_int = int(limit)
+        if start_ms is None and end_ms is None and limit_int <= 1500:
+            raw = self._get_json(
+                f"{BINANCE_FAPI}/fapi/v1/premiumIndexKlines",
+                {"symbol": symbol, "interval": interval, "limit": max(1, limit_int)},
+                cancel_check,
+            )
+            return self._parse_premium_index_klines(raw)
+
+        step_ms = self._interval_ms(interval)
+        end = int(end_ms) if end_ms is not None else int(time.time() * 1000)
+        if start_ms is not None:
+            cursor = int(max(0, start_ms))
+        else:
+            cursor = max(0, end - (max(1, limit_int) + 2) * step_ms)
+        frames: list[pd.DataFrame] = []
+        for _ in range(20):
+            self._check_cancel(cancel_check)
+            raw = self._get_json(
+                f"{BINANCE_FAPI}/fapi/v1/premiumIndexKlines",
+                {
+                    "symbol": symbol,
+                    "interval": interval,
+                    "startTime": cursor,
+                    "endTime": end,
+                    "limit": page_size,
+                },
+                cancel_check,
+            )
+            frame = self._parse_premium_index_klines(raw)
+            if frame.empty:
+                break
+            frames.append(frame)
+            last_ts = int(frame.index[-1])
+            if last_ts >= end or len(frame) < page_size:
+                break
+            cursor = last_ts + step_ms
+        if not frames:
+            return pd.DataFrame()
+        result = pd.concat(frames)
+        result = result[~result.index.duplicated(keep="last")].sort_index()
+        if start_ms is None and end_ms is None and limit_int > 0:
+            result = result.tail(limit_int)
+        return result
+
     def get_funding_history(
         self,
         symbol: str,
@@ -288,25 +339,39 @@ class MarketDataClient:
         *,
         cancel_check: CancelCheck = None,
     ) -> pd.Series:
-        """История ставки финансирования Binance Futures в процентах."""
-        payload = self._get_json(
-            f"{BINANCE_FAPI}/fapi/v1/fundingRate",
-            {
-                "symbol": symbol,
-                "startTime": int(max(0, start_ms)),
-                "endTime": int(end_ms),
-                "limit": 1000,
-            },
-            cancel_check,
-        )
-        if not isinstance(payload, list):
-            return pd.Series(dtype=float)
+        """История ставки финансирования Binance Futures в процентах (с пагинацией)."""
         collected: dict[int, float] = {}
-        for item in payload:
-            try:
-                collected[int(item["fundingTime"])] = float(item["fundingRate"]) * 100.0
-            except (KeyError, TypeError, ValueError):
-                continue
+        cursor = int(max(0, start_ms))
+        end = int(end_ms)
+        for _ in range(20):
+            self._check_cancel(cancel_check)
+            payload = self._get_json(
+                f"{BINANCE_FAPI}/fapi/v1/fundingRate",
+                {
+                    "symbol": symbol,
+                    "startTime": cursor,
+                    "endTime": end,
+                    "limit": 1000,
+                },
+                cancel_check,
+            )
+            if not isinstance(payload, list) or not payload:
+                break
+            newest: int | None = None
+            fresh = 0
+            for item in payload:
+                try:
+                    ts = int(item["fundingTime"])
+                    rate = float(item["fundingRate"]) * 100.0
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if ts not in collected:
+                    fresh += 1
+                collected[ts] = rate
+                newest = ts if newest is None else max(newest, ts)
+            if newest is None or fresh == 0 or len(payload) < 1000 or newest >= end:
+                break
+            cursor = newest + 1
         if not collected:
             return pd.Series(dtype=float)
         return pd.Series(collected, dtype=float).sort_index()

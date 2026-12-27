@@ -5,7 +5,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QKeyEvent, QResizeEvent
 from PySide6.QtWidgets import (
     QFrame,
@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QStackedWidget,
@@ -230,6 +231,9 @@ class MainWindow(QMainWindow):
         self._symbol_pill.setObjectName("SymbolPill")
         self._symbol_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._symbol_pill.setFixedHeight(32)
+        self._symbol_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._symbol_pill.setToolTip("Клик — выбрать тикер из watchlist (WATCHLIST_SYMBOLS)")
+        self._symbol_pill.installEventFilter(self)
 
         # Live-чип цены Binance Spot
         self._spot_price_pill = QFrame()
@@ -439,6 +443,42 @@ class MainWindow(QMainWindow):
             self._spot_price_val_lbl.setText("—")
             self._reset_spot_price_flash()
             self._events.emit_symbol_changed(clean)
+
+    # ==================== WATCHLIST ТИКЕРОВ ====================
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 - Qt API
+        if obj is self._symbol_pill and event.type() == QEvent.Type.MouseButtonRelease:
+            self._show_symbol_menu()
+            return True
+        return super().eventFilter(obj, event)
+
+    def _show_symbol_menu(self) -> None:
+        """Меню быстрого переключения тикеров из WATCHLIST_SYMBOLS."""
+        menu = QMenu(self)
+        settings = self._config.current
+        symbols = list(settings.watchlist_symbols) or [self._current_symbol]
+        for sym in symbols:
+            action = menu.addAction(sym)
+            action.setCheckable(True)
+            action.setChecked(sym == self._current_symbol)
+            action.triggered.connect(
+                lambda _checked=False, value=sym: self._select_watchlist_symbol(value)
+            )
+        menu.exec(self._symbol_pill.mapToGlobal(self._symbol_pill.rect().bottomLeft()))
+
+    def _select_watchlist_symbol(self, symbol: str) -> None:
+        clean = str(symbol).strip().upper()
+        if not clean:
+            return
+        if clean != self._current_symbol:
+            try:
+                self._config.patch_raw({"SYMBOL": clean})
+            except Exception:  # noqa: BLE001 - смена тикера не должна падать
+                logging.getLogger(__name__).warning(
+                    "Не удалось сохранить SYMBOL в config.json", exc_info=True
+                )
+            self.set_symbol(clean)
+            self._events.emit_config_changed(self._config.current)
 
     def show_reference_price(self, value: Any) -> None:
         """Показывает референсную цену, если live-цена ещё не приходила."""

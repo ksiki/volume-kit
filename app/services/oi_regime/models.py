@@ -39,6 +39,14 @@ class RegimeParams:
     use_okx: bool = True
     visible_bars: int = 200
     tz_offset_hours: int = 0
+    # MAD floor для robust Z: 0 — выключен (legacy MeanAD-fallback)
+    z_scale_floor_frac: float = 0.15
+    # Горизонты статистики отработки (бары)
+    outcome_horizons: tuple[int, ...] = (3, 6, 12)
+    # Режим поглощения: "v1" (односвечная, медианный диапазон) | "v2" (ATR + 2 бара)
+    absorption_mode: str = "v1"
+    # Порог «усилие без результата» для v2: диапазон/прогресс свечи в долях ATR
+    absorption_effort_atr: float = 0.90
 
 
 @dataclass
@@ -94,6 +102,8 @@ class CandleBar:
     atr14: float | None = None
     atr14_pct: float | None = None
     range_atr: float | None = None
+    # ---- шкала Z-score ΔOI: "pct" (%ΔOI) или "abs" (абсолютный ΔOI) ----
+    z_doi_source: str | None = None
 
 
 @dataclass
@@ -151,6 +161,8 @@ class TrapLevel:
     regime_key: str
     strength: float
     is_mitigated: bool = False
+    # Индекс первого закрытого бара, снявшего уровень (None — не снят).
+    mitigated_at_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -172,6 +184,8 @@ class MultiBarZone:
     peak_z_delta: float
     price_low: float
     price_high: float
+    # Подтип зоны набора: "flat" | "initiative" | "climax" (None для зон закрытия)
+    subtype: str | None = None
 
 
 @dataclass(frozen=True)
@@ -203,6 +217,82 @@ class OutcomeStats:
     generated_bars: int = 0
 
 
+@dataclass(frozen=True)
+class ArchiveCoverage:
+    """Покрытие OI-архива SQLite (для честного статуса в UI)."""
+
+    first_oi_ts_ms: int | None = None
+    last_oi_ts_ms: int | None = None
+    oi_bars: int = 0
+    total_bars: int = 0
+
+
+@dataclass(frozen=True)
+class RrMetric:
+    """Оценка отработки сетапа по фиксированному R:R (без заглядывания в будущее)."""
+
+    rr: float
+    n: int = 0
+    tp: int = 0
+    sl: int = 0
+    open: int = 0
+    hit_tp_pct: float | None = None  # доля TP среди всех оценённых (n), %
+    expectancy_r: float | None = None  # p_tp*RR - p_sl*1.0 + p_open*mean_open_r
+
+
+@dataclass
+class SetupStatRow:
+    """Строка статистики сетапов (секция + группа + метрики)."""
+
+    section: str
+    key: str
+    label: str
+    side: str  # "LONG" | "SHORT" | "MIXED"
+    count: int
+    horizons: list[OutcomeHorizonRow] = field(default_factory=list)
+    rr: list[RrMetric] = field(default_factory=list)
+    low_sample: bool = False
+
+
+@dataclass(frozen=True)
+class SetupEntry:
+    """Один сетап с исходом (для кэша SQLite и экспорта CSV)."""
+
+    setup_id: str
+    kind: str
+    label: str
+    direction: str
+    anchor_time_ms: int
+    entry_price: float | None
+    atr14: float | None
+    subtype: str | None = None
+    # horizon -> (mfe_pct, mae_pct, close_pct)
+    outcomes: dict[int, tuple[float | None, float | None, float | None]] = field(
+        default_factory=dict
+    )
+    rr15_outcome: str | None = None
+    rr15_r: float | None = None
+    rr20_outcome: str | None = None
+    rr20_r: float | None = None
+
+
+@dataclass
+class SetupStats:
+    """Сводная статистика сетапов по всей накопленной базе баров с OI."""
+
+    generated_bars: int = 0
+    oi_bars: int = 0
+    first_oi_ts_ms: int | None = None
+    last_oi_ts_ms: int | None = None
+    rows: list[SetupStatRow] = field(default_factory=list)
+    entries: list[SetupEntry] = field(default_factory=list)
+
+    def rows_for(self, section: str | tuple[str, ...]) -> list[SetupStatRow]:
+        """Строки выбранной секции (секций)."""
+        sections = (section,) if isinstance(section, str) else tuple(section)
+        return [row for row in self.rows if row.section in sections]
+
+
 @dataclass
 class RegimeBundle:
     """Полный результат загрузки и расчёта, готовый для отрисовки."""
@@ -229,6 +319,10 @@ class RegimeBundle:
     multi_zones: list[MultiBarZone] = field(default_factory=list)
     outcome_stats: OutcomeStats = field(default_factory=OutcomeStats)
     oi_unavailable_before_index: int | None = None
+    # ---- Фаза 3: архив SQLite, сетапы и R:R ----
+    setup_stats: SetupStats = field(default_factory=SetupStats)
+    archive_coverage: ArchiveCoverage | None = None
+    analytics_cache_hit: bool = False
 
     @property
     def last_price(self) -> float | None:

@@ -17,6 +17,7 @@ from app.services.oi_regime.engine import build_bundle
 from app.services.oi_regime.fetcher import RawRegimeData
 from app.services.oi_regime.models import RegimeBundle, RegimeParams
 from app.tools.oi_regime.page import OIRegimePage
+from app.tools.oi_regime.profiles import resolve_for_tf
 from app.ui.workers.oi_regime_worker import OIRegimeWorker
 
 log = logging.getLogger(__name__)
@@ -25,21 +26,32 @@ _CACHE_LIMIT = 4
 
 
 def _params_from_settings(settings: AppSettings, timeframe: str | None = None) -> RegimeParams:
+    tf = str(timeframe or settings.oi_default_timeframe).strip().lower()
+    z_window, threshold_oi, threshold_delta = resolve_for_tf(settings, tf)
     return RegimeParams(
-        timeframe=timeframe or settings.oi_default_timeframe,
-        z_window=settings.oi_z_window,
-        threshold_oi=settings.oi_threshold_oi,
-        threshold_delta=settings.oi_threshold_delta,
+        timeframe=tf or settings.oi_default_timeframe,
+        z_window=z_window,
+        threshold_oi=threshold_oi,
+        threshold_delta=threshold_delta,
         absorption_close_ratio=settings.oi_absorption_close_ratio,
         absorption_min_z_delta=settings.oi_absorption_min_z_delta,
+        absorption_effort_range_ratio=settings.oi_absorption_effort_range_ratio,
+        absorption_mode=settings.oi_absorption_mode,
+        absorption_effort_atr=settings.oi_absorption_effort_atr,
         spot_sync_min_z=settings.oi_spot_sync_min_z,
         spot_div_min_z=settings.oi_spot_div_min_z,
         spot_dead_max_z=settings.oi_spot_dead_max_z,
         spot_dead_extreme_oi_z=settings.oi_spot_dead_extreme_oi_z,
+        multi_bar_window=settings.oi_multi_bar_window,
+        multi_bar_threshold_oi=settings.oi_multi_bar_threshold_oi,
+        multi_bar_threshold_delta=settings.oi_multi_bar_threshold_delta,
+        trap_level_min_z=settings.oi_trap_level_min_z,
         use_bybit=settings.oi_use_bybit,
         use_okx=settings.oi_use_okx,
         visible_bars=settings.oi_visible_bars,
         tz_offset_hours=settings.tz_offset_hours,
+        z_scale_floor_frac=settings.oi_z_scale_floor_frac,
+        outcome_horizons=settings.oi_outcome_horizons,
     )
 
 
@@ -157,18 +169,54 @@ class OIRegimeTool(BaseTool):
             cached_raw=cached if mode == "live" else None,
             parent=page,
         )
-        worker.stage_changed.connect(self._on_stage)
-        worker.finished_ok.connect(self._on_finished)
-        worker.failed.connect(self._on_failed)
+        # Сигналы привязываем к конкретному воркеру: после смены тикера/ТФ
+        # ответы устаревшего потока игнорируются (per-symbol изоляция).
+        worker.stage_changed.connect(lambda text, w=worker: self._on_stage(text, w))
+        worker.finished_ok.connect(
+            lambda mode, bundle, raw, w=worker: self._on_finished(mode, bundle, raw, w)
+        )
+        worker.failed.connect(
+            lambda mode, message, w=worker: self._on_failed(mode, message, w)
+        )
         worker.finished.connect(lambda w=worker: self._cleanup_worker(w))
         self._worker = worker
         worker.start()
 
-    def _on_stage(self, text: str) -> None:
+    def _cancel_active_worker(self) -> None:
+        """Отменяет текущий фоновый запрос при смене тикера/таймфрейма."""
+        worker = self._worker
+        if worker is None:
+            return
+        self._worker = None
+        self._refresh_pending = False
+        if worker.isRunning():
+            worker.requestInterruption()
+            if not worker.wait(1500):
+                log.warning(
+                    "OI Regime: старый воркер не завершился за 1.5 с — принудительная отмена",
+                    extra={"tool": "OI Regime"},
+                )
+                worker.terminate()
+                worker.wait(300)
+
+    def _is_current_worker(self, worker: OIRegimeWorker | None) -> bool:
+        return worker is not None and worker is self._worker
+
+    def _on_stage(self, text: str, worker: OIRegimeWorker | None = None) -> None:
+        if not self._is_current_worker(worker):
+            return
         if self.is_widget_created:
             self.page.set_status_text(text, "loading")
 
-    def _on_finished(self, mode: str, bundle: object, raw: object) -> None:
+    def _on_finished(
+        self,
+        mode: str,
+        bundle: object,
+        raw: object,
+        worker: OIRegimeWorker | None = None,
+    ) -> None:
+        if not self._is_current_worker(worker):
+            return
         if not isinstance(bundle, RegimeBundle) or not isinstance(raw, RawRegimeData):
             return
         current = self.context.config.current.symbol
@@ -234,7 +282,11 @@ class OIRegimeTool(BaseTool):
                 }
         self._schedule_live()
 
-    def _on_failed(self, mode: str, message: str) -> None:
+    def _on_failed(
+        self, mode: str, message: str, worker: OIRegimeWorker | None = None
+    ) -> None:
+        if not self._is_current_worker(worker):
+            return
         if not self.is_widget_created:
             return
         self.page.set_error(message)
@@ -365,6 +417,7 @@ class OIRegimeTool(BaseTool):
     def _on_timeframe_changed(self, timeframe: str) -> None:
         if not self.is_widget_created:
             return
+        self._cancel_active_worker()
         params = replace(self.page.current_params, timeframe=timeframe)
         log_event(
             "run_start",
@@ -399,6 +452,9 @@ class OIRegimeTool(BaseTool):
                 payload.get("threshold_delta", self.page.current_params.threshold_delta)
             ),
             z_window=int(payload.get("z_window", self.page.current_params.z_window)),
+            visible_bars=int(
+                payload.get("visible_bars", self.page.current_params.visible_bars)
+            ),
         )
         symbol = self.context.config.current.symbol
         cached = self._get_cached_raw((symbol, params.timeframe), params)
@@ -507,14 +563,27 @@ class OIRegimeTool(BaseTool):
         cache_key = (settings.symbol, target_tf)
         cached = self._get_cached_raw(cache_key, params)
         cache_too_small = cached is None or len(cached.fut_klines) < (
-            settings.oi_visible_bars + settings.oi_z_window + 10
+            params.visible_bars + params.z_window + 10
         )
 
-        if symbol_changed or exchanges_changed:
+        if symbol_changed or tf_changed:
+            # Смена тикера/ТФ: активный запрос устарел — отменяем его,
+            # чтобы ответы старого воркера не попали в новый контекст.
+            self._cancel_active_worker()
+        if symbol_changed:
+            # Per-symbol изоляция кэша: оставляем только записи нового тикера.
+            self._cache = {
+                key: value
+                for key, value in self._cache.items()
+                if key[0] == settings.symbol
+            }
+        elif exchanges_changed:
             self._cache.clear()
         if symbol_changed:
             self._bundle = None
             self._seen_events.clear()
+            if self.is_widget_created:
+                self.page.clear_data()
 
         if symbol_changed or tf_changed or exchanges_changed or cache_too_small:
             if self._page_visible:

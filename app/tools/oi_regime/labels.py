@@ -49,6 +49,25 @@ MULTI_ZONE_SHORT: dict[str, str] = {
     "SHORT_CLOSE": "Сброс Ш",
 }
 
+# Подтипы зон набора (LONG_BUILD / SHORT_BUILD): краткая метка, заголовок и описание.
+MULTI_SUBTYPE_SHORT: dict[str, str] = {
+    "initiative": "иниц",
+    "climax": "клим",
+    "flat": "флэт",
+}
+
+MULTI_SUBTYPE_TITLE: dict[str, str] = {
+    "initiative": "Инициатива",
+    "climax": "Кульминация",
+    "flat": "Ровный набор",
+}
+
+MULTI_SUBTYPE_DESCRIPTION: dict[str, str] = {
+    "initiative": "экстремальный бар набора (S+/L+) в начале зоны — импульс инициативы",
+    "climax": "экстремальный бар набора или поглощение в конце зоны — захлопывание ловушки",
+    "flat": "ровная серия набора без доминирующего экстремального бара в начале или конце",
+}
+
 # Пресеты чувствительности: (ключ, подпись, порог OI, порог дельты).
 SENSITIVITY_PRESETS: tuple[tuple[str, str, float, float], ...] = (
     ("strict", "Строгий", 2.5, 2.0),
@@ -63,6 +82,25 @@ LAYER_OPTIONS: dict[str, tuple[str, str]] = {
     "standalone": ("OI_SHOW_STANDALONE_ABSORPTION", "Поглощения без OI"),
     "spot_z": ("OI_SHOW_SPOT_Z", "Спот на Z-графике"),
 }
+
+# Интенсивность мягких фоновых полос аномалий: ключ -> подпись в подменю «Слои».
+ANOMALY_BG_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("weak", "слабый"),
+    ("medium", "средний"),
+    ("off", "выкл"),
+)
+
+# Короткие теги типов уровней ловушек на графике.
+TRAP_LEVEL_TAG_ABSORPTION = "Погл."
+TRAP_LEVEL_TAG_BUILD = "Набор"
+
+# Подписи элементов управления тулбара OI & Delta Regime.
+AUTO_PROFILE_LABEL = "Авто"
+HIDE_CLOSES_LABEL = "Скрыть закрытия (−)"
+DEPTH_LABEL = "Глубина"
+
+# Режимы, которые относятся к «закрытиям» (скрываются фильтром OI_HIDE_CLOSES).
+CLOSE_REGIME_KEYS: tuple[str, ...] = ("LONG_CLOSE", "SHORT_CLOSE")
 
 
 def short_regime_label(regime_key: str | None, fallback: str | None = "") -> str:
@@ -111,6 +149,27 @@ def multi_zone_short(regime_key: str | None) -> str:
     if not regime_key:
         return "Мульти-бар"
     return MULTI_ZONE_SHORT.get(regime_key, "Мульти-бар")
+
+
+def multi_zone_subtype_short(subtype: str | None) -> str:
+    """Краткая метка подтипа зоны для ленты «М-бар»."""
+    if not subtype:
+        return ""
+    return MULTI_SUBTYPE_SHORT.get(subtype, "")
+
+
+def multi_zone_subtype_title(subtype: str | None) -> str:
+    """Понятный заголовок подтипа зоны для тултипа/легенды."""
+    if not subtype:
+        return ""
+    return MULTI_SUBTYPE_TITLE.get(subtype, "")
+
+
+def multi_zone_subtype_description(subtype: str | None) -> str:
+    """Пояснение подтипа зоны для тултипа/легенды."""
+    if not subtype:
+        return ""
+    return MULTI_SUBTYPE_DESCRIPTION.get(subtype, "")
 
 
 def spot_short_label(status: str) -> str:
