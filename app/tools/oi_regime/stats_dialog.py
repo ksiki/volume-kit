@@ -62,6 +62,11 @@ CSV_FIELDS: tuple[str, ...] = (
     "anchor_time_utc",
     "entry_price",
     "atr14",
+    "absorption_kind",
+    "zone_low",
+    "zone_high",
+    "line_price",
+    "merged_count",
     "horizon",
     "mfe_pct",
     "mae_pct",
@@ -126,6 +131,11 @@ def export_entries_csv(
                 "anchor_time_utc": _fmt_dt_utc(entry.anchor_time_ms),
                 "entry_price": entry.entry_price,
                 "atr14": entry.atr14,
+                "absorption_kind": entry.absorption_kind or "",
+                "zone_low": "" if entry.zone_low is None else entry.zone_low,
+                "zone_high": "" if entry.zone_high is None else entry.zone_high,
+                "line_price": "" if entry.line_price is None else entry.line_price,
+                "merged_count": int(entry.merged_count),
                 "rr15_outcome": entry.rr15_outcome or "",
                 "rr15_r": entry.rr15_r,
                 "rr20_outcome": entry.rr20_outcome or "",
@@ -351,7 +361,7 @@ class OutcomeStatsDialog(QDialog):
                 "Статистика появится после накопления закрытых баров с OI в SQLite-архиве"
             )
         self._filters_lbl.setText(
-            "Фильтры/пресет: " + (self._filters_text or "нет")
+            "Фильтры (график+статистика)/пресет: " + (self._filters_text or "нет")
         )
 
     def _fill_tables(self) -> None:

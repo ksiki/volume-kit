@@ -20,9 +20,10 @@
   немитигированной зоны;
 * «М-бар +» от бара завершения зоны в двух направлениях (продолжение/разворот);
 * подтипы «М-бар +» (``flat`` / ``initiative`` / ``climax``) + осмысленный срез
-  по споту внутри зоны: ``· спот подтверждён`` (большинство баров зоны
-  подтверждают направление набора знаком спотовой дельты) и
-  ``· дивергенция спота`` (большинство баров зоны расходятся с направлением).
+  по споту внутри зоны: ``· спот подтверждён`` (значимое большинство баров зоны
+  со статусом SYNC/DIV поддерживает направление оценки знаком спотовой дельты),
+  ``· дивергенция спота`` (значимое большинство против) и
+  ``· нейтральный спот`` (ничья или значимых голосов нет).
 """
 
 from __future__ import annotations
@@ -33,6 +34,8 @@ from typing import Any, Iterable
 import numpy as np
 
 from app.services.oi_regime.models import (
+    SPOT_STATUS_DIV,
+    SPOT_STATUS_SYNC,
     RrMetric,
     OutcomeHorizonRow,
     SetupEntry,
@@ -193,6 +196,12 @@ class _TrapZone:
     regime_keys: tuple[str, ...]
     mitigated_at: int | None = None
     retest_at: int | None = None
+    merged_count: int = 1
+
+    @property
+    def line_price(self) -> float:
+        """Защитная граница зоны — та же, что и линия на графике."""
+        return self.price_low if self.side == "SUPPORT" else self.price_high
 
 
 def _zone_source(regime_key: str) -> str:
@@ -228,6 +237,7 @@ def _group_trap_zones(levels: list[Any], bars: list[CandleBar], params: Any) -> 
             last.price_high = max(last.price_high, high)
             last.anchor_index = max(last.anchor_index, int(level.start_index))
             last.regime_keys = last.regime_keys + (str(level.regime_key),)
+            last.merged_count += 1
             continue
         zones.append(
             _TrapZone(
@@ -271,20 +281,42 @@ def _annotate_zones(zones: list[_TrapZone], bars: list[CandleBar]) -> None:
 
 
 def _find_retest(zone: _TrapZone, bars: list[CandleBar], start: int, stop_exclusive: int) -> int | None:
-    """Первый возврат цены в диапазон ещё немитигированной зоны (защита зоны)."""
+    """Первый возврат цены к немитигированной зоне **после отхода от неё**.
+
+    Мгновенное касание зоны на баре ``anchor + 1`` (цена просто продолжает
+    находиться в диапазоне сигнальной свечи) ретестом не считается: сначала
+    должен случиться отход — закрытие вне зоны в сторону сделки
+    (для поддержки ``close > price_high``, для сопротивления
+    ``close < price_low``) либо хотя бы один бар вне зоны (без касания её
+    диапазона). Только следующий возврат к границе/внутрь зоны с закрытием в
+    сторону сделки засчитывается как ретест.
+    """
     upper = min(stop_exclusive, len(bars))
+    eps = 1e-12
+    left_zone = False
     for idx in range(max(0, start), upper):
         bar = bars[idx]
         if bar.is_live:
             break
-        touched = float(bar.low) <= zone.price_high + 1e-12 and float(bar.high) >= zone.price_low - 1e-12
+        touched = (
+            float(bar.low) <= zone.price_high + eps
+            and float(bar.high) >= zone.price_low - eps
+        )
+        if zone.side == "SUPPORT":
+            departed = (not touched) or float(bar.close) > zone.price_high + eps
+        else:
+            departed = (not touched) or float(bar.close) < zone.price_low - eps
+        if not left_zone:
+            if departed:
+                left_zone = True
+            continue
         if not touched:
             continue
         if zone.side == "SUPPORT":
-            if float(bar.close) >= zone.price_low - 1e-12:
+            if float(bar.close) >= zone.price_low - eps:
                 return idx
         else:
-            if float(bar.close) <= zone.price_high + 1e-12:
+            if float(bar.close) <= zone.price_high + eps:
                 return idx
     return None
 
@@ -298,7 +330,8 @@ class _Group:
     key: str
     label: str
     side: str
-    setups: list[tuple[int, str, str | None]]
+    # (позиция бара-якоря, сторона сделки, подтип, метаданные зоны)
+    setups: list[tuple[int, str, str | None, dict[str, Any] | None]]
 
 
 def _get_group(
@@ -313,7 +346,7 @@ def _get_group(
 
 def _evaluate_entries(
     bars: list[CandleBar],
-    setups: list[tuple[int, str, str | None]],
+    setups: list[tuple[int, str, str | None, dict[str, Any] | None]],
     horizons: tuple[int, ...],
     *,
     key: str,
@@ -323,13 +356,14 @@ def _evaluate_entries(
     max_horizon = max(horizons)
     total = len(bars)
     entries: list[SetupEntry] = []
-    for pos, side, subtype in setups:
+    for pos, side, subtype, meta in setups:
         if pos < 0 or pos >= total:
             continue
         anchor = bars[pos]
         if anchor.close is None or float(anchor.close) <= 0:
             continue
         entry_price = float(anchor.close)
+        meta = meta or {}
         outcomes: dict[int, tuple[float | None, float | None, float | None]] = {}
         for horizon in horizons:
             if pos + horizon >= total:
@@ -368,6 +402,11 @@ def _evaluate_entries(
                 rr15_r=(float(rr15[1]) if rr15 is not None else None),
                 rr20_outcome=rr20[0] if rr20 is not None else None,
                 rr20_r=(float(rr20[1]) if rr20 is not None else None),
+                absorption_kind=meta.get("absorption_kind"),
+                zone_low=meta.get("zone_low"),
+                zone_high=meta.get("zone_high"),
+                line_price=meta.get("line_price"),
+                merged_count=int(meta.get("merged_count", 1) or 1),
             )
         )
     return entries
@@ -485,8 +524,10 @@ def _row_sort_key(row: SetupStatRow) -> tuple[Any, ...]:
             slice_rank = 1
         elif slice_part == "spot_divergent":
             slice_rank = 2
-        else:
+        elif slice_part == "spot_neutral":
             slice_rank = 3
+        else:
+            slice_rank = 4
         return (
             rank,
             _SUBTYPE_ORDER.index(subtype) if subtype in _SUBTYPE_ORDER else 9,
@@ -497,22 +538,26 @@ def _row_sort_key(row: SetupStatRow) -> tuple[Any, ...]:
     return (rank, _REGIME_KEY_ORDER.get(row.key, 50), 0, 0, row.key)
 
 
-def _spot_confirms_zone(
-    bar_list: list[CandleBar], zone: Any, side: str
-) -> bool | None:
-    """Подтверждает ли спот направление набора внутри зоны (большинство баров).
+def _zone_spot_bias(bar_list: list[CandleBar], zone: Any) -> int:
+    """Направление значимого спота внутри зоны набора: ``+1`` / ``-1`` / ``0``.
 
-    Возвращает ``True`` — спот подтверждён, ``False`` — дивергенция/слабый спот,
-    ``None`` — в зоне нет спотовых данных (срез не строится).
+    Голосуют только бары со значимым спотом по ``spot_status``:
+    ``SYNC`` и ``DIV`` (оба означают, что спотовая дельта значима; направление
+    берётся по знаку ``spot_delta``). Слабый/нейтральный спот
+    (``PASSIVE`` / ``NEUTRAL`` / ``UNAVAILABLE``) голосов не даёт и
+    дивергенцией не считается. При равенстве голосов или их отсутствии
+    возвращается ``0`` — зона попадёт в срез «нейтральный спот».
     """
     start = max(0, int(getattr(zone, "start_index", 0)))
     end = min(len(bar_list) - 1, int(getattr(zone, "end_index", -1)))
     if start > end:
-        return None
-    votes = 0
-    total = 0
+        return 0
+    positive = 0
+    negative = 0
     for index in range(start, end + 1):
         bar = bar_list[index]
+        if bar.spot_status not in (SPOT_STATUS_SYNC, SPOT_STATUS_DIV):
+            continue
         value = bar.spot_delta
         if value is None:
             continue
@@ -522,32 +567,69 @@ def _spot_confirms_zone(
             continue
         if not np.isfinite(number) or number == 0.0:
             continue
-        total += 1
-        if (side == "LONG" and number > 0) or (side == "SHORT" and number < 0):
-            votes += 1
-    if total == 0:
-        return None
-    return votes > total / 2.0
+        if number > 0:
+            positive += 1
+        else:
+            negative += 1
+    if positive > negative:
+        return 1
+    if negative > positive:
+        return -1
+    return 0
+
+
+_CLOSE_REGIME_KEYS: tuple[str, ...] = ("LONG_CLOSE", "SHORT_CLOSE")
+
+
+def _bar_passes_stats_filters(
+    bar: CandleBar,
+    *,
+    only_absorption: bool,
+    hide_weak_spot: bool,
+    hide_closes: bool,
+) -> bool:
+    """Проверяет бар-якорь сетапа по активным UI-фильтрам (как на графике)."""
+    if only_absorption and not bar.is_absorption:
+        return False
+    if hide_weak_spot and bar.spot_status not in (SPOT_STATUS_SYNC, SPOT_STATUS_DIV):
+        return False
+    if hide_closes and bar.regime_key in _CLOSE_REGIME_KEYS:
+        return False
+    return True
 
 
 def compute_setup_stats(
     bars: list[CandleBar],
     params: Any = None,
     horizons: Iterable[Any] | None = None,
+    *,
+    only_absorption: bool = False,
+    hide_weak_spot: bool = False,
+    hide_closes: bool = False,
 ) -> SetupStats:
-    """Полная статистика сетапов по всей накопленной истории (только бары с OI)."""
+    """Полная статистика сетапов по всей накопленной истории (только бары с OI).
+
+    UI-фильтры ``only_absorption`` / ``hide_weak_spot`` / ``hide_closes``
+    применяются к барам-якорям сетапов так же, как на графике и в ленте,
+    поэтому вкладки статистики и экспорт CSV синхронизированы с тулбаром.
+    """
     from app.services.oi_regime.engine import (  # локальный импорт: разрыв цикла
         multi_bar_zones_all,
         trap_level_candidates,
     )
 
+    filters_key = (
+        bool(only_absorption),
+        bool(hide_weak_spot),
+        bool(hide_closes),
+    )
     bar_list = [bar for bar in bars if bar is not None]
     horizons_clean = _normalize_horizons(
         horizons
         if horizons is not None
         else getattr(params, "outcome_horizons", None)
     )
-    stats = SetupStats(generated_bars=len(bar_list))
+    stats = SetupStats(generated_bars=len(bar_list), filters=filters_key)
     oi_timestamps = [
         int(bar.open_time_ms) for bar in bar_list if not bar.is_live and bar.has_oi
     ]
@@ -555,6 +637,14 @@ def compute_setup_stats(
     if oi_timestamps:
         stats.first_oi_ts_ms = min(oi_timestamps)
         stats.last_oi_ts_ms = max(oi_timestamps)
+
+    def _visible(bar: CandleBar) -> bool:
+        return _bar_passes_stats_filters(
+            bar,
+            only_absorption=filters_key[0],
+            hide_weak_spot=filters_key[1],
+            hide_closes=filters_key[2],
+        )
 
     groups: dict[str, _Group] = {}
 
@@ -579,16 +669,16 @@ def compute_setup_stats(
         )
 
     for pos, bar in enumerate(bar_list):
-        if not _valid_anchor(bar):
+        if not _valid_anchor(bar) or not _visible(bar):
             continue
         if bar.is_anomaly and bar.regime_key in REGIME_SIDE:
             side = REGIME_SIDE[bar.regime_key]
             group = groups[f"regime_{bar.regime_key}"]
-            group.setups.append((pos, side, None))
+            group.setups.append((pos, side, None, None))
         if bar.is_absorption and bar.absorption_side in ABSORPTION_SIDE:
             side = ABSORPTION_SIDE[bar.absorption_side]
             group = groups[f"absorption_{bar.absorption_side}"]
-            group.setups.append((pos, side, None))
+            group.setups.append((pos, side, None, None))
 
     # ---- 2. Зоны ловушек: формирование (все зоны) и ретест ----
     if params is not None:
@@ -602,15 +692,36 @@ def compute_setup_stats(
             label = f"Формирование: {src_label} · {side_label} ({direction})"
             group = _get_group(groups, "trap_formation", key, label, direction)
             anchor = int(zone.anchor_index)
-            if 0 <= anchor < len(bar_list) and _valid_anchor(bar_list[anchor]):
-                group.setups.append((anchor, direction, None))
+            anchor_bar = bar_list[anchor] if 0 <= anchor < len(bar_list) else None
+            absorption_kind = (
+                (anchor_bar.absorption_kind or "single")
+                if (zone.source == "absorption" and anchor_bar is not None)
+                else None
+            )
+            meta = {
+                "absorption_kind": absorption_kind,
+                "zone_low": float(zone.price_low),
+                "zone_high": float(zone.price_high),
+                "line_price": float(zone.line_price),
+                "merged_count": int(zone.merged_count),
+            }
+            if (
+                anchor_bar is not None
+                and _valid_anchor(anchor_bar)
+                and _visible(anchor_bar)
+            ):
+                group.setups.append((anchor, direction, None, meta))
             if zone.retest_at is not None:
                 rpos = int(zone.retest_at)
                 rkey = f"trap_retest_{zone.side.lower()}"
                 rlabel = f"Ретест зоны: {side_label} ({direction})"
                 rgroup = _get_group(groups, "trap_retest", rkey, rlabel, direction)
-                if 0 <= rpos < len(bar_list) and _valid_anchor(bar_list[rpos]):
-                    rgroup.setups.append((rpos, direction, None))
+                if (
+                    0 <= rpos < len(bar_list)
+                    and _valid_anchor(bar_list[rpos])
+                    and _visible(bar_list[rpos])
+                ):
+                    rgroup.setups.append((rpos, direction, None, meta))
 
     # ---- 3-4. «М-бар +» в двух направлениях и подтипы ----
     if params is not None:
@@ -639,13 +750,20 @@ def compute_setup_stats(
             if not (0 <= pos < len(bar_list)):
                 continue
             anchor = bar_list[pos]
-            if not _valid_anchor(anchor):
+            if not _valid_anchor(anchor) or not _visible(anchor):
                 continue
             base_side = "LONG" if zone.regime_key == "LONG_BUILD" else "SHORT"
             reversal_side = _opposite(base_side)
             subtype = zone.subtype
-            trend_group.setups.append((pos, base_side, subtype))
-            reversal_group.setups.append((pos, reversal_side, subtype))
+            zone_meta = {
+                "absorption_kind": None,
+                "zone_low": float(zone.price_low),
+                "zone_high": float(zone.price_high),
+                "line_price": None,
+                "merged_count": 1,
+            }
+            trend_group.setups.append((pos, base_side, subtype, zone_meta))
+            reversal_group.setups.append((pos, reversal_side, subtype, zone_meta))
             if subtype not in _SUBTYPE_ORDER:
                 continue
             title = _SUBTYPE_TITLES[subtype]
@@ -653,24 +771,29 @@ def compute_setup_stats(
                 ("trend", base_side, "по направлению"),
                 ("reversal", reversal_side, "в разворот"),
             )
+            bias = _zone_spot_bias(bar_list, zone)
             for mode, side_dir, mode_label in mode_defs:
                 key = f"subtype_{subtype}_{mode}"
                 label = f"{title} ({subtype}) · {mode_label}"
                 group = _get_group(groups, "multi_subtype", key, label, "MIXED")
-                group.setups.append((pos, side_dir, subtype))
+                group.setups.append((pos, side_dir, subtype, zone_meta))
                 if not spot_any:
                     continue
-                confirmed = _spot_confirms_zone(bar_list, zone, side_dir)
-                if confirmed is None:
-                    continue
-                slice_part = "spot_confirmed" if confirmed else "spot_divergent"
-                slice_label = (
-                    "спот подтверждён" if confirmed else "дивергенция спота"
-                )
+                # Знак спота относительно направления оценки: LONG → +bias, SHORT → -bias.
+                signed = bias if side_dir == "LONG" else -bias
+                if signed > 0:
+                    slice_part = "spot_confirmed"
+                    slice_label = "спот подтверждён"
+                elif signed < 0:
+                    slice_part = "spot_divergent"
+                    slice_label = "дивергенция спота"
+                else:
+                    slice_part = "spot_neutral"
+                    slice_label = "нейтральный спот"
                 skey = f"subtype_{subtype}_{mode}_{slice_part}"
                 slabel = f"{label} · {slice_label}"
                 sgroup = _get_group(groups, "multi_subtype", skey, slabel, "MIXED")
-                sgroup.setups.append((pos, side_dir, subtype))
+                sgroup.setups.append((pos, side_dir, subtype, zone_meta))
 
     rows: list[SetupStatRow] = []
     entries: list[SetupEntry] = []

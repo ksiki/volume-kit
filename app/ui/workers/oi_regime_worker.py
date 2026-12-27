@@ -41,12 +41,18 @@ class OIRegimeWorker(QThread):
         mode: str = "full",
         cached_raw: RawRegimeData | None = None,
         parent: QObject | None = None,
+        stats_filters: tuple[bool, bool, bool] = (False, False, False),
     ) -> None:
         super().__init__(parent)
         self._symbol = str(symbol).strip().upper()
         self._params = params
         self._mode = "live" if mode == "live" else "full"
         self._cached_raw = cached_raw
+        self._stats_filters = (
+            bool(stats_filters[0]) if len(stats_filters) > 0 else False,
+            bool(stats_filters[1]) if len(stats_filters) > 1 else False,
+            bool(stats_filters[2]) if len(stats_filters) > 2 else False,
+        )
         self._cancel_event = threading.Event()
 
     @property
@@ -97,7 +103,12 @@ class OIRegimeWorker(QThread):
 
             if store is None:
                 self._stage("Расчёт матрицы аномалий...")
-                bundle = build_bundle(raw, self._params, self._symbol)
+                bundle = build_bundle(
+                    raw,
+                    self._params,
+                    self._symbol,
+                    stats_filters=self._stats_filters,
+                )
                 if self._is_cancelled():
                     return
                 self.finished_ok.emit(self._mode, bundle, raw)
@@ -143,11 +154,18 @@ class OIRegimeWorker(QThread):
                 step_ms=raw.step_ms,
                 cache=get_analytics_cache(),
                 coverage=coverage,
+                stats_filters=self._stats_filters,
             )
             if not cache_hit:
                 try:
+                    # В SQLite-архив сетапов пишем сырую (нефильтрованную) статистику:
+                    # UI-фильтры не должны менять содержимое архива.
                     persist_setups(
-                        store, self._symbol, tf, self._params, bundle.setup_stats
+                        store,
+                        self._symbol,
+                        tf,
+                        self._params,
+                        bundle.setup_stats_raw or bundle.setup_stats,
                     )
                 except Exception:  # noqa: BLE001
                     log.warning("Не удалось сохранить сетапы в SQLite", exc_info=True)

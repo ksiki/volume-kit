@@ -105,6 +105,7 @@ class OIRegimeTool(BaseTool):
         page.refresh_requested.connect(lambda: self.start_fetch("full", manual=True))
         page.timeframe_changed.connect(self._on_timeframe_changed)
         page.params_changed.connect(self._on_params_changed)
+        page.filters_changed.connect(self._on_filters_changed)
         page.live_toggled.connect(self._on_live_toggled)
         page.visibility_changed.connect(self._on_visibility_changed)
         page.defaults_reset.connect(self._on_defaults_reset)
@@ -168,6 +169,7 @@ class OIRegimeTool(BaseTool):
             mode=mode,
             cached_raw=cached if mode == "live" else None,
             parent=page,
+            stats_filters=page.current_stats_filters(),
         )
         # Сигналы привязываем к конкретному воркеру: после смены тикера/ТФ
         # ответы устаревшего потока игнорируются (per-symbol изоляция).
@@ -227,11 +229,18 @@ class OIRegimeTool(BaseTool):
                 QTimer.singleShot(50, lambda: self.start_fetch("full", manual=False))
             return
 
-        # Если параметры в UI изменились, пока шёл запрос, пересчитываем из свежих raw.
+        # Если параметры или UI-фильтры в UI изменились, пока шёл запрос,
+        # пересчитываем из свежих raw.
         current_params = replace(self.page.current_params, timeframe=bundle.timeframe)
-        if current_params != bundle.params:
+        current_filters = self.page.current_stats_filters()
+        if current_params != bundle.params or current_filters != bundle.stats_filters:
             try:
-                bundle = build_bundle(raw, current_params, bundle.symbol)
+                bundle = build_bundle(
+                    raw,
+                    current_params,
+                    bundle.symbol,
+                    stats_filters=current_filters,
+                )
             except Exception:
                 log.exception(
                     "Не удалось пересчитать OI Regime с актуальными параметрами",
@@ -424,7 +433,12 @@ class OIRegimeTool(BaseTool):
         )
         if cached is not None:
             try:
-                bundle = build_bundle(cached, params, cached.symbol)
+                bundle = build_bundle(
+                    cached,
+                    params,
+                    cached.symbol,
+                    stats_filters=self.page.current_stats_filters(),
+                )
                 self._bundle = bundle
                 self.page.apply_bundle(bundle)
             except Exception:
@@ -457,7 +471,12 @@ class OIRegimeTool(BaseTool):
                 self.start_fetch("full", manual=False)
             return
         try:
-            bundle = build_bundle(cached, params, symbol)
+            bundle = build_bundle(
+                cached,
+                params,
+                symbol,
+                stats_filters=self.page.current_stats_filters(),
+            )
         except Exception:
             log.exception(
                 "Ошибка пересчёта OI Regime из кэша", extra={"tool": "OI Regime"}
@@ -485,6 +504,39 @@ class OIRegimeTool(BaseTool):
                 extra={"tool": "OI Regime"},
             )
             self.start_fetch("full", manual=False)
+
+    def _on_filters_changed(self) -> None:
+        """UI-фильтры изменились: пересчитываем статистику/бандл без загрузки сети.
+
+        Фильтры влияют только на производную статистику сетапов и отображение;
+        свежие raw-данные берём из локального кэша, а при его отсутствии —
+        запускаем штатную полную загрузку (если страница видима).
+        """
+        if not self.is_widget_created:
+            return
+        symbol = self.context.config.current.symbol
+        params = self.page.current_params
+        filters = self.page.current_stats_filters()
+        cached = self._get_cached_raw((symbol, params.timeframe), params)
+        if cached is None:
+            if self._page_visible and self._worker is None:
+                self.start_fetch("full", manual=False)
+            return
+        try:
+            bundle = build_bundle(
+                cached,
+                params,
+                symbol,
+                stats_filters=filters,
+            )
+        except Exception:
+            log.exception(
+                "Ошибка пересчёта OI Regime при смене фильтров",
+                extra={"tool": "OI Regime"},
+            )
+            return
+        self._bundle = bundle
+        self.page.apply_bundle(bundle)
 
     def _on_defaults_reset(self, timeframe_changed: bool) -> None:
         """Реакция на «↺ Сброс»: полный refresh при смене ТФ, иначе пересчёт из кэша."""

@@ -242,7 +242,14 @@ def _spot_and_context_rows(chart, bar) -> list[str]:
     else:
         rows.append('<span style="color:#94A3B8;">Спот: недоступен</span>')
     if bar.is_absorption:
-        suffix = " (без всплеска OI)" if bar.is_standalone_absorption else ""
+        kind_parts: list[str] = []
+        if bar.is_standalone_absorption:
+            kind_parts.append("без всплеска OI")
+        if bar.absorption_kind == "two_bar":
+            kind_parts.append("2 бара")
+        elif bar.absorption_kind == "single":
+            kind_parts.append("1 бар")
+        suffix = f" ({', '.join(kind_parts)})" if kind_parts else ""
         rows.append(
             f'<span style="color:#FBBF24;">⚠ Поглощение{suffix}: '
             f'{bar.absorption_reason or "да"}</span>'

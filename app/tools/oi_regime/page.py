@@ -80,6 +80,7 @@ class OIRegimePage(QWidget):
     refresh_requested = Signal()
     timeframe_changed = Signal(str)
     params_changed = Signal(dict)
+    filters_changed = Signal()
     live_toggled = Signal(bool)
     visibility_changed = Signal(bool)
     defaults_reset = Signal(bool)  # True, если таймфрейм изменился
@@ -672,6 +673,15 @@ class OIRegimePage(QWidget):
             return
         self._apply_filters()
         self._save_toolbar_state()
+        self.filters_changed.emit()
+
+    def current_stats_filters(self) -> tuple[bool, bool, bool]:
+        """Активные UI-фильтры, синхронные с графиком/лентой/статистикой."""
+        return (
+            bool(self._abs_cb.isChecked()),
+            bool(self._weak_cb.isChecked()),
+            bool(self._closes_cb.isChecked()),
+        )
 
     def _on_zscore_toggled(self, enabled: bool) -> None:
         self.chart.set_show_zscore(enabled)

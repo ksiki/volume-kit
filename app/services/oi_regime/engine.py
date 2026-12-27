@@ -501,10 +501,14 @@ def _absorption(
     range_ratio: float | None,
     regime_key: str | None,
     params: RegimeParams,
-) -> tuple[bool, str | None, str | None]:
-    """Поглощение: свечной отбой против дельты либо «усилие без результата»."""
+) -> tuple[bool, str | None, str | None, str | None]:
+    """Поглощение v1: отбой против дельты либо «усилие без результата».
+
+    Возвращает ``(is_absorption, side, reason, kind)``; ``kind`` всегда
+    ``"single"`` для v1 (односвечная формула).
+    """
     if z_fut is None:
-        return False, None, None
+        return False, None, None, None
     bar_range = bar_high - bar_low
     close_pos = (bar_close - bar_low) / bar_range if bar_range > 0 else 0.5
     effort = (
@@ -524,7 +528,7 @@ def _absorption(
         if reasons:
             if regime_key == "SHORT_CLOSE":
                 reasons.insert(0, "лимитное сопротивление при закрытии шортов")
-            return True, "LONG_TRAP", "; ".join(reasons)
+            return True, "LONG_TRAP", "; ".join(reasons), "single"
 
     if z_fut <= -params.absorption_min_z_delta:
         reasons = []
@@ -537,22 +541,43 @@ def _absorption(
         if reasons:
             if regime_key == "LONG_CLOSE":
                 reasons.insert(0, "лимитная поддержка при закрытии лонгов")
-            return True, "SHORT_TRAP", "; ".join(reasons)
+            return True, "SHORT_TRAP", "; ".join(reasons), "single"
 
-    return False, None, None
+    return False, None, None, None
 
 
 def _absorption_activity_ok(
     z_doi: float | None, vol_ratio: float | None, params: RegimeParams
 ) -> bool:
-    """Подтверждение активностью для v2: экстремальный ΔOI или объём выше медианы."""
+    """Подтверждение активностью для v2: И экстремальный ΔOI, И объём выше медианы."""
     z_ok = (
         z_doi is not None
         and np.isfinite(z_doi)
         and abs(z_doi) >= 0.5 * params.threshold_oi
     )
     vol_ok = vol_ratio is not None and np.isfinite(vol_ratio) and vol_ratio >= 0.8
-    return bool(z_ok or vol_ok)
+    return bool(z_ok and vol_ok)
+
+
+def _pair_activity_ok(
+    z_doi: float | None,
+    prev_z_doi: float | None,
+    vol_ratio: float | None,
+    prev_vol_ratio: float | None,
+    params: RegimeParams,
+) -> bool:
+    """Активность пары баров для 2-барного v2: max по |z_doi| И max по объёму."""
+    z_abs: list[float] = []
+    for value in (z_doi, prev_z_doi):
+        if value is not None and np.isfinite(float(value)):
+            z_abs.append(abs(float(value)))
+    vol_values: list[float] = []
+    for value in (vol_ratio, prev_vol_ratio):
+        if value is not None and np.isfinite(float(value)):
+            vol_values.append(float(value))
+    z_ok = bool(z_abs) and max(z_abs) >= 0.5 * params.threshold_oi
+    vol_ok = bool(vol_values) and max(vol_values) >= 0.8
+    return bool(z_ok and vol_ok)
 
 
 def _absorption_v2(
@@ -575,7 +600,9 @@ def _absorption_v2(
     delta2: float | None = None,
     z_delta2: float | None = None,
     prev_z_fut: float | None = None,
-) -> tuple[bool, str | None, str | None]:
+    prev_z_doi: float | None = None,
+    prev_vol_ratio: float | None = None,
+) -> tuple[bool, str | None, str | None, str | None]:
     """Поглощение v2: ATR-нормировка усилия, 2-барное поглощение и фильтр активности.
 
     Отличия от v1:
@@ -583,9 +610,17 @@ def _absorption_v2(
       вместо сжатия к медианному диапазону;
     * добавлено 2-барное поглощение (накопленная дельта + сжатый прогресс к ATR
       либо возврат цены 2-й свечой против знака дельты);
-    * малообъёмные «пустые» бары без подтверждения ``|z_doi|`` или объёма отсекаются.
+    * фильтр активности: ``|z_doi| >= 0.5·threshold_oi`` **И** объём
+      ``>= 0.8`` медианы; для 2-барной ветки активность проверяется по паре
+      баров (``max`` по ``|z_doi|`` и ``max`` по объёму).
+
+    Возвращает ``(is_absorption, side, reason, kind)``; ``kind`` —
+    ``"single"`` (односвечная ветка) или ``"two_bar"`` (2-барная ветка).
     """
     activity_ok = _absorption_activity_ok(z_doi, vol_ratio, params)
+    pair_activity_ok = _pair_activity_ok(
+        z_doi, prev_z_doi, vol_ratio, prev_vol_ratio, params
+    )
     bar_range = bar_high - bar_low
     close_pos = (bar_close - bar_low) / bar_range if bar_range > 0 else 0.5
     effort_atr = float(params.absorption_effort_atr)
@@ -607,7 +642,7 @@ def _absorption_v2(
             if reasons:
                 if regime_key == "SHORT_CLOSE":
                     reasons.insert(0, "лимитное сопротивление при закрытии шортов")
-                return True, "LONG_TRAP", "; ".join(reasons)
+                return True, "LONG_TRAP", "; ".join(reasons), "single"
 
         if z_fut <= -params.absorption_min_z_delta:
             reasons = []
@@ -622,11 +657,11 @@ def _absorption_v2(
             if reasons:
                 if regime_key == "LONG_CLOSE":
                     reasons.insert(0, "лимитная поддержка при закрытии лонгов")
-                return True, "SHORT_TRAP", "; ".join(reasons)
+                return True, "SHORT_TRAP", "; ".join(reasons), "single"
 
     # ---- Многосвечное (2 бара) поглощение: актуально для 1h ----
     if (
-        activity_ok
+        pair_activity_ok
         and not is_live
         and not prev_live
         and prev_open is not None
@@ -675,12 +710,12 @@ def _absorption_v2(
                 if direction > 0:
                     if regime_key == "SHORT_CLOSE":
                         reasons.insert(0, "лимитное сопротивление при закрытии шортов")
-                    return True, "LONG_TRAP", "; ".join(reasons)
+                    return True, "LONG_TRAP", "; ".join(reasons), "two_bar"
                 if regime_key == "LONG_CLOSE":
                     reasons.insert(0, "лимитная поддержка при закрытии лонгов")
-                return True, "SHORT_TRAP", "; ".join(reasons)
+                return True, "SHORT_TRAP", "; ".join(reasons), "two_bar"
 
-    return False, None, None
+    return False, None, None, None
 
 
 def _spot_status(
@@ -730,12 +765,22 @@ def trap_level_candidates(
 ) -> list[TrapLevel]:
     """Строит ВСЕ уровни «застрявших» участников, включая митигированные.
 
-    Поиск снятия уровня (первый последующий close ниже low для SUPPORT или выше
-    high для RESISTANCE) выполняется через сегментные деревья минимума/максимума
+    Единая геометрия зоны (SSOT для графика, митигации, статистики и CSV):
+    * ``price_low = bar.low``, ``price_high = bar.high`` — полный диапазон свечи;
+    * ``price_mid`` (линия и подпись цены на графике) = защитная граница:
+      ``price_low`` для SUPPORT, ``price_high`` для RESISTANCE;
+    * митигация — закрытие свечи строго за этой же защитной границей
+      (``close < price_low`` для SUPPORT, ``close > price_high`` для RESISTANCE).
+
+    Поиск снятия уровня выполняется через сегментные деревья минимума/максимума
     по close за O(log n) на бар → итоговая сложность O(n log n) вместо O(n²).
     Митигированные уровни помечаются ``is_mitigated=True`` и
     ``mitigated_at_index`` — они нужны исторической статистике (без ошибки
     выжившего), но не попадают в проекцию на графике.
+
+    Поглощения дают уровень только при подтверждении OI (``is_anomaly``),
+    то есть когда на свече гарантированно рисуется маркер поглощения.
+    Standalone-поглощения («Поглощение без OI») уровней не создают.
 
     Маппинг сторон (зафиксирован):
     * ``LONG_BUILD`` → SUPPORT, ``SHORT_BUILD`` → RESISTANCE;
@@ -797,16 +842,25 @@ def trap_level_candidates(
     for index, bar in enumerate(bars):
         if bar.is_live or bar.is_warmup or not bar.has_oi:
             continue
+        # «Поглощение без OI» — исключительно визуальный слой (янтарные ромбы),
+        # уровни ловушек и статистика «Зона Ловушки» его не используют.
+        if bar.is_standalone_absorption:
+            continue
         strength = max(abs(bar.z_doi or 0.0), abs(bar.z_fut_delta or 0.0))
         side: str | None = None
+        absorption_kind: str | None = None
         if (
             bar.regime_key in ("LONG_BUILD", "SHORT_BUILD")
             and strength >= params.trap_level_min_z
         ):
             side = "SUPPORT" if bar.regime_key == "LONG_BUILD" else "RESISTANCE"
         if side is None:
-            strong_absorption = bar.is_absorption and (
-                bar.is_anomaly or strength >= params.trap_level_min_z
+            # Уровень «Погл.» создаётся только при подтверждении OI (is_anomaly):
+            # это гарантирует видимый маркер поглощения на свече старта.
+            strong_absorption = bool(
+                bar.is_absorption
+                and bar.is_anomaly
+                and not bar.is_standalone_absorption
             )
             if not strong_absorption:
                 continue
@@ -816,22 +870,26 @@ def trap_level_candidates(
                 side = "SUPPORT"
             else:
                 continue
+            absorption_kind = bar.absorption_kind or "single"
 
-        price_low = min(bar.open, bar.close)
-        price_high = max(bar.open, bar.close)
-        if price_high - price_low <= _EPS:
-            price_low, price_high = bar.low, bar.high
-        regime_key = bar.regime_key or (
-            "ABSORPTION_RESISTANCE" if side == "RESISTANCE" else "ABSORPTION_SUPPORT"
+        price_low = float(bar.low)
+        price_high = float(bar.high)
+        line_price = price_low if side == "SUPPORT" else price_high
+        regime_key = (
+            bar.regime_key
+            if absorption_kind is None and bar.regime_key
+            else (
+                "ABSORPTION_RESISTANCE"
+                if side == "RESISTANCE"
+                else "ABSORPTION_SUPPORT"
+            )
         )
 
         if side == "SUPPORT":
-            broken_at = _find_less(
-                1, 0, size - 1, index + 1, closed_last, float(bar.low)
-            )
+            broken_at = _find_less(1, 0, size - 1, index + 1, closed_last, price_low)
         else:
             broken_at = _find_greater(
-                1, 0, size - 1, index + 1, closed_last, float(bar.high)
+                1, 0, size - 1, index + 1, closed_last, price_high
             )
         levels.append(
             TrapLevel(
@@ -840,12 +898,13 @@ def trap_level_candidates(
                 open_time_ms=bar.open_time_ms,
                 price_low=float(price_low),
                 price_high=float(price_high),
-                price_mid=float((bar.high + bar.low) / 2.0),
+                price_mid=float(line_price),
                 side=side,
                 regime_key=regime_key,
                 strength=float(strength),
                 is_mitigated=broken_at is not None,
                 mitigated_at_index=(int(broken_at) if broken_at is not None else None),
+                absorption_kind=absorption_kind,
             )
         )
     return levels
@@ -1165,7 +1224,7 @@ def _compute_bars_full(
         )
 
         if use_absorption_v2:
-            is_absorption, absorption_side, absorption_reason = _absorption_v2(
+            is_absorption, absorption_side, absorption_reason, absorption_kind = _absorption_v2(
                 bar_open,
                 bar_close,
                 bar_high,
@@ -1184,9 +1243,11 @@ def _compute_bars_full(
                 delta2=_opt_float(delta2_arr[pos]),
                 z_delta2=_opt_float(z_delta2_arr[pos]),
                 prev_z_fut=_opt_float(z_fut_arr[pos - 1]) if pos > 0 else None,
+                prev_z_doi=_opt_float(z_doi_arr[pos - 1]) if pos > 0 else None,
+                prev_vol_ratio=_opt_float(vol_ratio_arr[pos - 1]) if pos > 0 else None,
             )
         else:
-            is_absorption, absorption_side, absorption_reason = _absorption(
+            is_absorption, absorption_side, absorption_reason, absorption_kind = _absorption(
                 bar_open,
                 bar_close,
                 bar_high,
@@ -1293,6 +1354,7 @@ def _compute_bars_full(
                 is_standalone_absorption=bool(
                     is_absorption and not is_anomaly and not is_warmup
                 ),
+                absorption_kind=absorption_kind,
                 basis_pct=_opt_float(basis_arr[pos]),
                 funding_rate=_opt_float(funding_arr[pos]),
                 multi_regime_key=multi_regime_key,
@@ -1315,6 +1377,7 @@ def analyze_frame(
     *,
     fetched_at_ms: int,
     step_ms: int,
+    stats_filters: tuple[bool, bool, bool] = (False, False, False),
 ) -> RegimeBundle:
     """Считает Z-score, режимы, теги и собирает видимый bundle."""
     frame = aligned.frame
@@ -1335,6 +1398,7 @@ def analyze_frame(
         symbol,
         fetched_at_ms=fetched_at_ms,
         step_ms=step_ms,
+        stats_filters=stats_filters,
     )
 
 
@@ -1350,14 +1414,23 @@ def _assemble_bundle(
     setup_stats: SetupStats | None = None,
     archive_coverage: ArchiveCoverage | None = None,
     cache_hit: bool = False,
+    stats_filters: tuple[bool, bool, bool] = (False, False, False),
 ) -> RegimeBundle:
     """Собирает видимый хвост графика, события, зоны и статистику из bars_full."""
     active_exchanges: list[str] = list(aligned.active_exchanges or ["binance"])
     horizons = _outcome_horizons(params)
+    filters_key = tuple(bool(v) for v in stats_filters)
     if outcome_stats is None:
         outcome_stats = _outcome_stats(bars_full, horizons)
     if setup_stats is None:
-        setup_stats = compute_setup_stats(bars_full, params, horizons)
+        setup_stats = compute_setup_stats(
+            bars_full,
+            params,
+            horizons,
+            only_absorption=filters_key[0],
+            hide_weak_spot=filters_key[1],
+            hide_closes=filters_key[2],
+        )
     if archive_coverage is None:
         archive_coverage = coverage_from_bars(bars_full)
     visible = bars_full[-max(1, int(params.visible_bars)) :]
@@ -1456,6 +1529,7 @@ def _assemble_bundle(
         setup_stats=setup_stats,
         archive_coverage=archive_coverage,
         analytics_cache_hit=bool(cache_hit),
+        stats_filters=filters_key,
     )
 
 
@@ -1464,6 +1538,7 @@ def build_bundle(
     params: RegimeParams,
     symbol: str,
     now_ms: int | None = None,
+    stats_filters: tuple[bool, bool, bool] = (False, False, False),
 ) -> RegimeBundle:
     """Полный конвейер: выравнивание сырых данных + расчёт матрицы."""
     aligned = align_raw(raw, params, now_ms=now_ms)
@@ -1473,5 +1548,6 @@ def build_bundle(
         symbol,
         fetched_at_ms=raw.fetched_at_ms,
         step_ms=raw.step_ms,
+        stats_filters=stats_filters,
     )
 

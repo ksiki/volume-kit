@@ -93,6 +93,8 @@ class CandleBar:
     live_progress: float = 1.0
     range_ratio: float | None = None
     is_standalone_absorption: bool = False
+    # Происхождение поглощения: "single" | "two_bar" | None (не поглощение)
+    absorption_kind: str | None = None
     basis_pct: float | None = None
     funding_rate: float | None = None
     multi_regime_key: str | None = None
@@ -163,6 +165,8 @@ class TrapLevel:
     is_mitigated: bool = False
     # Индекс первого закрытого бара, снявшего уровень (None — не снят).
     mitigated_at_index: int | None = None
+    # Происхождение уровня-поглощения: "single" | "two_bar" | None (уровень набора).
+    absorption_kind: str | None = None
 
 
 @dataclass(frozen=True)
@@ -274,6 +278,12 @@ class SetupEntry:
     rr15_r: float | None = None
     rr20_outcome: str | None = None
     rr20_r: float | None = None
+    # ---- геометрия зоны ловушки (для сетапов «Зона Ловушки») ----
+    absorption_kind: str | None = None
+    zone_low: float | None = None
+    zone_high: float | None = None
+    line_price: float | None = None
+    merged_count: int = 1
 
 
 @dataclass
@@ -286,6 +296,9 @@ class SetupStats:
     last_oi_ts_ms: int | None = None
     rows: list[SetupStatRow] = field(default_factory=list)
     entries: list[SetupEntry] = field(default_factory=list)
+    # Активные UI-фильтры (only_absorption, hide_weak_spot, hide_closes),
+    # с которыми посчитана статистика.
+    filters: tuple[bool, bool, bool] = (False, False, False)
 
     def rows_for(self, section: str | tuple[str, ...]) -> list[SetupStatRow]:
         """Строки выбранной секции (секций)."""
@@ -321,6 +334,10 @@ class RegimeBundle:
     oi_unavailable_before_index: int | None = None
     # ---- Фаза 3: архив SQLite, сетапы и R:R ----
     setup_stats: SetupStats = field(default_factory=SetupStats)
+    # Статистика без UI-фильтров — для записи в SQLite-архив сетапов.
+    setup_stats_raw: SetupStats | None = None
+    # UI-фильтры, с которыми посчитана setup_stats: (only_absorption, hide_weak_spot, hide_closes).
+    stats_filters: tuple[bool, bool, bool] = (False, False, False)
     archive_coverage: ArchiveCoverage | None = None
     analytics_cache_hit: bool = False
 

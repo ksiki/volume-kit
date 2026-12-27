@@ -98,7 +98,12 @@ class ArchiveSnapshot:
     key: tuple[Any, ...]
     bars: list[CandleBar] = field(default_factory=list)
     outcome_stats: OutcomeStats = field(default_factory=OutcomeStats)
+    # Статистика БЕЗ UI-фильтров (сырая, для записи в SQLite-архив сетапов).
     setup_stats: SetupStats = field(default_factory=SetupStats)
+    # Статистика по комбинациям UI-фильтров (only_absorption, hide_weak_spot, hide_closes).
+    setup_stats_by_filters: dict[tuple[bool, bool, bool], SetupStats] = field(
+        default_factory=dict
+    )
     last_atr14: float | None = None
     created_at_ms: int = 0
 
@@ -390,6 +395,7 @@ def analyze_archive(
     step_ms: int,
     cache: AnalyticsCache | None = None,
     coverage: ArchiveCoverage | None = None,
+    stats_filters: tuple[bool, bool, bool] = (False, False, False),
 ) -> tuple[RegimeBundle, bool]:
     """Аналитика по всей базе SQLite с кэшем по закрытой части архива.
 
@@ -397,6 +403,12 @@ def analyze_archive(
     закрытых баров и статистики сетапов не выполняется: переиспользуется
     снимок по ключу ``(symbol, tf, params_hash, last_closed_bar_ms, ...)``,
     а при наличии live-свечи пересчитывается только короткий live-хвост.
+
+    UI-фильтры ``stats_filters`` = ``(only_absorption, hide_weak_spot,
+    hide_closes)`` применяются только к производной статистике сетапов:
+    сырые бары и сырая статистика (``bundle.setup_stats_raw``) остаются
+    неизменными, а фильтрованная статистика кэшируется отдельно по
+    комбинации флагов в рамках того же снимка.
     """
     frame = aligned.frame
     if frame is None or frame.empty:
@@ -411,6 +423,11 @@ def analyze_archive(
     if closed.empty and live_frame.empty:
         raise RuntimeError("Нет данных для расчёта OI & Delta Regime")
 
+    filters_key = (
+        bool(stats_filters[0]) if len(stats_filters) > 0 else False,
+        bool(stats_filters[1]) if len(stats_filters) > 1 else False,
+        bool(stats_filters[2]) if len(stats_filters) > 2 else False,
+    )
     horizons = _outcome_horizons(params)
     key = AnalyticsCache.make_key(symbol, params, closed)
     snapshot = cache.get(key) if cache is not None else None
@@ -419,7 +436,10 @@ def analyze_archive(
         cache_hit = True
         closed_bars = snapshot.bars
         outcome_stats = snapshot.outcome_stats
-        setup_stats = snapshot.setup_stats
+        raw_setup_stats = snapshot.setup_stats
+        if not raw_setup_stats.rows and not raw_setup_stats.entries and closed_bars:
+            raw_setup_stats = compute_setup_stats(closed_bars, params, horizons)
+            snapshot.setup_stats = raw_setup_stats
         last_atr = snapshot.last_atr14
     else:
         cache_hit = False
@@ -434,21 +454,37 @@ def analyze_archive(
                 step_ms=step_ms,
             )
         outcome_stats = _outcome_stats(closed_bars, horizons)
-        setup_stats = compute_setup_stats(closed_bars, params, horizons)
+        raw_setup_stats = compute_setup_stats(closed_bars, params, horizons)
         last_atr = next(
             (bar.atr14 for bar in reversed(closed_bars) if bar.atr14 is not None), None
         )
+        snapshot = ArchiveSnapshot(
+            key=key,
+            bars=closed_bars,
+            outcome_stats=outcome_stats,
+            setup_stats=raw_setup_stats,
+            setup_stats_by_filters={},
+            last_atr14=last_atr,
+            created_at_ms=int(time.time() * 1000),
+        )
         if cache is not None:
-            cache.put(
-                ArchiveSnapshot(
-                    key=key,
-                    bars=closed_bars,
-                    outcome_stats=outcome_stats,
-                    setup_stats=setup_stats,
-                    last_atr14=last_atr,
-                    created_at_ms=int(time.time() * 1000),
-                )
+            cache.put(snapshot)
+
+    if filters_key == (False, False, False):
+        setup_stats = raw_setup_stats
+    else:
+        cached_stats = snapshot.setup_stats_by_filters.get(filters_key)
+        if cached_stats is None:
+            cached_stats = compute_setup_stats(
+                closed_bars,
+                params,
+                horizons,
+                only_absorption=filters_key[0],
+                hide_weak_spot=filters_key[1],
+                hide_closes=filters_key[2],
             )
+            snapshot.setup_stats_by_filters[filters_key] = cached_stats
+        setup_stats = cached_stats
 
     live_bars: list[CandleBar] = []
     if not live_frame.empty and not closed.empty:
@@ -474,7 +510,9 @@ def analyze_archive(
         setup_stats=setup_stats,
         archive_coverage=archive_coverage,
         cache_hit=cache_hit,
+        stats_filters=filters_key,
     )
+    bundle.setup_stats_raw = raw_setup_stats
     return bundle, cache_hit
 
 

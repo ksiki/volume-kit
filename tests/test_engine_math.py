@@ -114,21 +114,23 @@ def test_trap_levels_side_mapping_and_mitigation_filter() -> None:
         make_bar(0, regime_key="LONG_BUILD", is_anomaly=True, z_doi=3.5, z_fut=1.0),
         # Сильный набор шортов -> сопротивление (RESISTANCE)
         make_bar(1, regime_key="SHORT_BUILD", is_anomaly=True, z_doi=-3.2, z_fut=-1.0),
-        # Поглощение LONG_TRAP -> сопротивление
+        # Поглощение LONG_TRAP с подтверждением OI (is_anomaly) -> сопротивление
         make_bar(
             2,
             is_absorption=True,
+            is_anomaly=True,
             absorption_side="LONG_TRAP",
-            z_doi=0.1,
+            z_doi=-3.0,
             z_fut=-3.0,
             regime_key=None,
         ),
-        # Поглощение SHORT_TRAP -> поддержка
+        # Поглощение SHORT_TRAP с подтверждением OI (is_anomaly) -> поддержка
         make_bar(
             3,
             is_absorption=True,
+            is_anomaly=True,
             absorption_side="SHORT_TRAP",
-            z_doi=0.1,
+            z_doi=3.0,
             z_fut=3.0,
             regime_key=None,
         ),
@@ -142,8 +144,11 @@ def test_trap_levels_side_mapping_and_mitigation_filter() -> None:
     assert by_index[2].side == "RESISTANCE"
     assert by_index[3].side == "SUPPORT"
     assert 4 not in by_index
-    assert by_index[2].regime_key.startswith("ABSORPTION")
-    assert by_index[3].regime_key.startswith("ABSORPTION")
+    assert by_index[2].regime_key == "ABSORPTION_RESISTANCE"
+    assert by_index[3].regime_key == "ABSORPTION_SUPPORT"
+    assert by_index[2].absorption_kind == "single"
+    assert by_index[3].absorption_kind == "single"
+    assert by_index[0].absorption_kind is None
 
 
 def test_trap_levels_drops_mitigated_levels() -> None:
