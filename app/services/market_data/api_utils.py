@@ -38,6 +38,16 @@ OKX_OI_LIMIT = 100
 OKX_MAX_PAGES = 30
 BINANCE_OI_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
 SECONDARY_RECOVERY_COOLDOWN_MS = 5 * 60 * 1000
+MAX_OI_PAGES = 80
+OI_PAGE_OVERLAP = 5
+
+
+def oi_pages_needed(need_points: int, page_limit: int, *, extra: int = 2) -> int:
+    """Количество страниц на ``need_points`` с запасом (ограничено MAX_OI_PAGES)."""
+    need = max(1, int(need_points))
+    limit = max(1, int(page_limit))
+    pages = (need + OI_PAGE_OVERLAP + limit - 1) // limit + max(0, int(extra))
+    return max(1, min(MAX_OI_PAGES, pages))
 
 # Фиксированный порядок бирж для подписей, статусов и агрегации.
 EXCHANGE_ORDER: tuple[str, ...] = ("binance", "bybit", "okx")

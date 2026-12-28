@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
-from typing import Callable
+from collections.abc import Callable
 
 import pandas as pd
 import requests
@@ -23,14 +24,14 @@ from app.services.market_data.api_utils import (
     BINANCE_OI_LIMIT,
     BINANCE_SPOT,
     BYBIT_API,
-    BYBIT_MAX_PAGES,
     BYBIT_OI_LIMIT,
-    OKX_MAX_PAGES,
+    MAX_OI_PAGES,
     OKX_OI_HISTORY_URL,
     OKX_OI_LIMIT,
     OKX_OPEN_INTEREST_URL,
     finite,
     now_ms,
+    oi_pages_needed,
 )
 
 CancelCheck = Callable[[], object] | None
@@ -217,6 +218,8 @@ class MarketDataClient:
     ) -> pd.DataFrame:
         """История свечей с пагинацией по ``startTime``/``endTime`` (вперёд)."""
         step_ms = self._interval_ms(interval)
+        page_cap = 1000 if market == "spot" else 1500
+        limit_per_page = max(1, min(int(limit_per_page), page_cap))
         cursor = int(max(0, start_ms))
         end = int(end_ms)
         frames: list[pd.DataFrame] = []
@@ -447,11 +450,17 @@ class MarketDataClient:
         now_ms_value: int,
         *,
         cancel_check: CancelCheck = None,
-    ) -> pd.Series:
+        return_usd: bool = False,
+    ) -> pd.Series | tuple[pd.Series, pd.Series | None]:
         collected: dict[int, float] = {}
+        usd_collected: dict[int, float] = {}
         end_time = int(now_ms_value)
         pages = 0
-        while pages < 12:
+        max_pages = max(
+            12, math.ceil(max(1, need_points) / BINANCE_OI_LIMIT) + 2
+        )
+        max_pages = min(max_pages, MAX_OI_PAGES)
+        while pages < max_pages:
             self._check_cancel(cancel_check)
             payload = self._get_json(
                 f"{BINANCE_FAPI}/futures/data/openInterestHist",
@@ -467,9 +476,12 @@ class MarketDataClient:
                 break
             for item in payload:
                 try:
-                    collected[int(item["timestamp"])] = float(item["sumOpenInterest"])
+                    ts = int(item["timestamp"])
+                    collected[ts] = float(item["sumOpenInterest"])
                 except (KeyError, TypeError, ValueError):
                     continue
+                if return_usd and finite(item.get("sumOpenInterestValue")):
+                    usd_collected[ts] = float(item["sumOpenInterestValue"])
             try:
                 oldest = int(payload[0]["timestamp"])
             except (KeyError, TypeError, ValueError):
@@ -484,8 +496,21 @@ class MarketDataClient:
             end_time = oldest - 1
 
         if not collected:
-            return pd.Series(dtype=float)
-        return pd.Series(collected, dtype=float).sort_index().tail(need_points + 5)
+            coin = pd.Series(dtype=float)
+            return (coin, None) if return_usd else coin
+        coin = pd.Series(collected, dtype=float).sort_index().tail(need_points + 5)
+        if not return_usd:
+            return coin
+        usd: pd.Series | None = None
+        if usd_collected:
+            usd = (
+                pd.Series(usd_collected, dtype=float)
+                .sort_index()
+                .reindex(coin.index)
+            )
+            if usd.notna().sum() == 0:
+                usd = None
+        return coin, usd
 
     def get_binance_oi_latest(
         self,
@@ -494,21 +519,39 @@ class MarketDataClient:
         limit: int = 5,
         *,
         cancel_check: CancelCheck = None,
-    ) -> pd.Series:
+        return_usd: bool = False,
+    ) -> pd.Series | tuple[pd.Series, pd.Series | None]:
         payload = self._get_json(
             f"{BINANCE_FAPI}/futures/data/openInterestHist",
             {"symbol": symbol, "period": period, "limit": int(limit)},
             cancel_check,
         )
         if not isinstance(payload, list):
-            return pd.Series(dtype=float)
+            empty = pd.Series(dtype=float)
+            return (empty, None) if return_usd else empty
         collected: dict[int, float] = {}
+        usd_collected: dict[int, float] = {}
         for item in payload:
             try:
-                collected[int(item["timestamp"])] = float(item["sumOpenInterest"])
+                ts = int(item["timestamp"])
+                collected[ts] = float(item["sumOpenInterest"])
             except (KeyError, TypeError, ValueError):
                 continue
-        return pd.Series(collected, dtype=float).sort_index()
+            if return_usd and finite(item.get("sumOpenInterestValue")):
+                usd_collected[ts] = float(item["sumOpenInterestValue"])
+        coin = pd.Series(collected, dtype=float).sort_index()
+        if not return_usd:
+            return coin
+        usd: pd.Series | None = None
+        if usd_collected and not coin.empty:
+            usd = (
+                pd.Series(usd_collected, dtype=float)
+                .sort_index()
+                .reindex(coin.index)
+            )
+            if usd.notna().sum() == 0:
+                usd = None
+        return coin, usd
 
     def get_bybit_oi_history(
         self,
@@ -517,11 +560,18 @@ class MarketDataClient:
         need_points: int,
         desired_start: int,
         *,
+        end_ms: int | None = None,
+        max_pages: int | None = None,
         cancel_check: CancelCheck = None,
     ) -> pd.Series:
         collected: dict[int, float] = {}
         cursor: str | None = None
-        for _ in range(BYBIT_MAX_PAGES):
+        pages_cap = (
+            max(1, min(int(max_pages), MAX_OI_PAGES))
+            if max_pages is not None
+            else oi_pages_needed(need_points, BYBIT_OI_LIMIT)
+        )
+        for _ in range(pages_cap):
             self._check_cancel(cancel_check)
             params: dict[str, object] = {
                 "category": "linear",
@@ -531,6 +581,8 @@ class MarketDataClient:
             }
             if cursor:
                 params["cursor"] = cursor
+            elif end_ms is not None:
+                params["endTime"] = int(end_ms)
             payload = self._get_json(
                 f"{BYBIT_API}/v5/market/open-interest", params, cancel_check
             )
@@ -596,20 +648,29 @@ class MarketDataClient:
         need_points: int,
         desired_start: int,
         *,
+        end_ms: int | None = None,
+        max_pages: int | None = None,
         cancel_check: CancelCheck = None,
-    ) -> pd.Series:
-        """История OI OKX (oiCcy — уже в базовой монете, ctVal не нужен)."""
+        return_usd: bool = False,
+    ) -> pd.Series | tuple[pd.Series, pd.Series | None]:
+        """История OI OKX (oiCcy — базовая монета, oiUsd — USD-ноционал)."""
         collected: dict[int, float] = {}
-        end_ms: int | None = None
-        for _ in range(OKX_MAX_PAGES):
+        usd_collected: dict[int, float] = {}
+        end_cursor: int | None = int(end_ms) if end_ms is not None else None
+        pages_cap = (
+            max(1, min(int(max_pages), MAX_OI_PAGES))
+            if max_pages is not None
+            else oi_pages_needed(need_points, OKX_OI_LIMIT)
+        )
+        for _ in range(pages_cap):
             self._check_cancel(cancel_check)
             params: dict[str, object] = {
                 "instId": inst_id,
                 "period": period,
                 "limit": OKX_OI_LIMIT,
             }
-            if end_ms is not None:
-                params["end"] = int(end_ms)
+            if end_cursor is not None:
+                params["end"] = int(end_cursor)
             payload = self._get_json(OKX_OI_HISTORY_URL, params, cancel_check)
             if not isinstance(payload, dict) or str(payload.get("code")) != "0":
                 raise MarketDataError(f"Ошибка OKX open-interest-history: {payload}")
@@ -628,6 +689,8 @@ class MarketDataClient:
                 if ts not in collected:
                     fresh += 1
                 collected[ts] = value
+                if return_usd and len(row) > 3 and finite(row[3]):
+                    usd_collected[ts] = float(row[3])
                 oldest = ts if oldest is None else min(oldest, ts)
 
             if oldest is None or fresh == 0:
@@ -636,11 +699,24 @@ class MarketDataClient:
                 break
             if oldest <= desired_start:
                 break
-            end_ms = oldest - 1
+            end_cursor = oldest - 1
 
         if not collected:
-            return pd.Series(dtype=float)
-        return pd.Series(collected, dtype=float).sort_index().tail(need_points + 5)
+            coin = pd.Series(dtype=float)
+            return (coin, None) if return_usd else coin
+        coin = pd.Series(collected, dtype=float).sort_index().tail(need_points + 5)
+        if not return_usd:
+            return coin
+        usd: pd.Series | None = None
+        if usd_collected:
+            usd = (
+                pd.Series(usd_collected, dtype=float)
+                .sort_index()
+                .reindex(coin.index)
+            )
+            if usd.notna().sum() == 0:
+                usd = None
+        return coin, usd
 
     def get_okx_oi_latest(
         self,
@@ -649,7 +725,8 @@ class MarketDataClient:
         limit: int = 5,
         *,
         cancel_check: CancelCheck = None,
-    ) -> pd.Series:
+        return_usd: bool = False,
+    ) -> pd.Series | tuple[pd.Series, pd.Series | None]:
         payload = self._get_json(
             OKX_OI_HISTORY_URL,
             {"instId": inst_id, "period": period, "limit": int(limit)},
@@ -658,12 +735,28 @@ class MarketDataClient:
         if not isinstance(payload, dict) or str(payload.get("code")) != "0":
             raise MarketDataError(f"Ошибка OKX open-interest-history: {payload}")
         collected: dict[int, float] = {}
+        usd_collected: dict[int, float] = {}
         for row in payload.get("data") or []:
             try:
-                collected[int(row[0])] = float(row[2])
+                ts = int(row[0])
+                collected[ts] = float(row[2])
             except (IndexError, TypeError, ValueError):
                 continue
-        return pd.Series(collected, dtype=float).sort_index()
+            if return_usd and len(row) > 3 and finite(row[3]):
+                usd_collected[ts] = float(row[3])
+        coin = pd.Series(collected, dtype=float).sort_index()
+        if not return_usd:
+            return coin
+        usd: pd.Series | None = None
+        if usd_collected and not coin.empty:
+            usd = (
+                pd.Series(usd_collected, dtype=float)
+                .sort_index()
+                .reindex(coin.index)
+            )
+            if usd.notna().sum() == 0:
+                usd = None
+        return coin, usd
 
     # -------------------- LIVE OI --------------------
 
@@ -680,18 +773,29 @@ class MarketDataClient:
     def get_bybit_live_oi(
         self, symbol: str, *, cancel_check: CancelCheck = None
     ) -> float | None:
+        coin, _usd = self.get_bybit_live_oi_pair(symbol, cancel_check=cancel_check)
+        return coin
+
+    def get_bybit_live_oi_pair(
+        self, symbol: str, *, cancel_check: CancelCheck = None
+    ) -> tuple[float | None, float | None]:
+        """Текущий OI Bybit: (openInterest в базовой монете, openInterestValue в USD)."""
         payload = self._get_json(
             f"{BYBIT_API}/v5/market/tickers",
             {"category": "linear", "symbol": symbol},
             cancel_check,
         )
         if not isinstance(payload, dict) or payload.get("retCode") != 0:
-            return None
+            return None, None
         items = (payload.get("result") or {}).get("list") or []
         if not items:
-            return None
-        value = items[0].get("openInterest")
-        return float(value) if finite(value) else None
+            return None, None
+        coin = items[0].get("openInterest")
+        usd = items[0].get("openInterestValue")
+        return (
+            float(coin) if finite(coin) else None,
+            float(usd) if finite(usd) else None,
+        )
 
     def get_okx_live_oi(
         self, inst_id: str, *, cancel_check: CancelCheck = None
@@ -713,5 +817,8 @@ class MarketDataClient:
             ts = int(item.get("ts"))
         except (TypeError, ValueError):
             ts = now_ms()
-        return LiveOIValue(timestamp_ms=ts, value=float(item["oiCcy"]))
+        usd_value = float(item["oiUsd"]) if finite(item.get("oiUsd")) else None
+        return LiveOIValue(
+            timestamp_ms=ts, value=float(item["oiCcy"]), usd_value=usd_value
+        )
 

@@ -63,6 +63,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # CVD & OI Flow
     "CVD_DEFAULT_TIMEFRAME": "1h",
     "CVD_VISIBLE_BARS": 400,
+    "CVD_HISTORY_BARS": 5000,
+    "CVD_CACHE_ENABLED": True,
     "CVD_REFRESH_SEC": 60,
     "CVD_CVD_MODE": "window",
     "CVD_PRICE_MODE": "candles",
@@ -260,6 +262,8 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
         "OI_USE_OKX": bool(merged["OI_USE_OKX"]),
         "CVD_DEFAULT_TIMEFRAME": cvd_timeframe,
         "CVD_VISIBLE_BARS": int(_clamp(int(merged["CVD_VISIBLE_BARS"]), 60, 400)),
+        "CVD_HISTORY_BARS": int(_clamp(int(merged["CVD_HISTORY_BARS"]), 100, 5000)),
+        "CVD_CACHE_ENABLED": bool(merged["CVD_CACHE_ENABLED"]),
         "CVD_REFRESH_SEC": int(_clamp(int(merged["CVD_REFRESH_SEC"]), 0, 120)),
         "CVD_CVD_MODE": cvd_mode,
         "CVD_PRICE_MODE": cvd_price_mode,
@@ -307,6 +311,8 @@ class AppSettings:
     oi_use_okx: bool
     cvd_default_timeframe: str
     cvd_visible_bars: int
+    cvd_history_bars: int
+    cvd_cache_enabled: bool
     cvd_refresh_sec: int
     cvd_cvd_mode: str
     cvd_price_mode: str
@@ -356,6 +362,8 @@ class AppSettings:
             oi_use_okx=bool(merged["OI_USE_OKX"]),
             cvd_default_timeframe=str(merged["CVD_DEFAULT_TIMEFRAME"]).strip().lower(),
             cvd_visible_bars=int(merged["CVD_VISIBLE_BARS"]),
+            cvd_history_bars=int(merged["CVD_HISTORY_BARS"]),
+            cvd_cache_enabled=bool(merged["CVD_CACHE_ENABLED"]),
             cvd_refresh_sec=int(merged["CVD_REFRESH_SEC"]),
             cvd_cvd_mode=str(merged["CVD_CVD_MODE"]).strip().lower(),
             cvd_price_mode=str(merged["CVD_PRICE_MODE"]).strip().lower(),

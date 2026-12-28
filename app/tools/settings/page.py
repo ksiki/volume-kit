@@ -396,6 +396,11 @@ class SettingsPage(QWidget):
         self._cvd_visible = QSpinBox()
         self._cvd_visible.setRange(60, 400)
 
+        self._cvd_history = QSpinBox()
+        self._cvd_history.setRange(100, 5000)
+        self._cvd_history.setSingleStep(100)
+        self._cvd_history.setSuffix(" бар")
+
         self._cvd_refresh = QSpinBox()
         self._cvd_refresh.setRange(0, 120)
         self._cvd_refresh.setSuffix(" сек")
@@ -418,6 +423,9 @@ class SettingsPage(QWidget):
             "ТФ по умолчанию (CVD_DEFAULT_TIMEFRAME):", self._cvd_tf_combo
         )
         instrument_form.addRow("Видимых баров (CVD_VISIBLE_BARS):", self._cvd_visible)
+        instrument_form.addRow(
+            "Глубина истории (CVD_HISTORY_BARS):", self._cvd_history
+        )
         instrument_form.addRow(
             "Автообновление (CVD_REFRESH_SEC):", self._cvd_refresh
         )
@@ -557,6 +565,7 @@ class SettingsPage(QWidget):
             str(cfg.get("CVD_DEFAULT_TIMEFRAME", "1h"))
         )
         self._cvd_visible.setValue(int(cfg.get("CVD_VISIBLE_BARS", 200)))
+        self._cvd_history.setValue(int(cfg.get("CVD_HISTORY_BARS", 5000)))
         self._cvd_refresh.setValue(int(cfg.get("CVD_REFRESH_SEC", 60)))
         self._set_combo_data(
             self._cvd_mode_combo, str(cfg.get("CVD_CVD_MODE", "window"))
@@ -684,6 +693,7 @@ class SettingsPage(QWidget):
             "OI_USE_OKX": self._oi_use_okx.isChecked(),
             "CVD_DEFAULT_TIMEFRAME": self._cvd_tf_combo.currentText(),
             "CVD_VISIBLE_BARS": self._cvd_visible.value(),
+            "CVD_HISTORY_BARS": self._cvd_history.value(),
             "CVD_REFRESH_SEC": self._cvd_refresh.value(),
             "CVD_CVD_MODE": str(self._cvd_mode_combo.currentData() or "window"),
             "CVD_PRICE_MODE": str(self._cvd_price_combo.currentData() or "candles"),

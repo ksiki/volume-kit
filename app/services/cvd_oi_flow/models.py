@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+import numpy as np
 import pandas as pd
 
 from app.services.market_data.api_models import PremiumIndex
@@ -27,6 +28,7 @@ class DashboardParams:
     use_bybit: bool = True
     use_okx: bool = True
     tz_offset_hours: int = 0
+    history_bars: int = 5000
 
 
 @dataclass
@@ -83,6 +85,11 @@ class DashboardRaw:
     enabled_exchanges: tuple[str, ...] = ("binance",)
     warnings: list[str] = field(default_factory=list)
     fetched_at_ms: int = 0
+    oi_usd_by_exchange: dict[str, pd.Series] = field(default_factory=dict)
+    live_oi_usd_by_exchange: dict[str, float | None] = field(default_factory=dict)
+    premium_klines: pd.DataFrame | None = None
+    anchor_open_ms: int | None = None
+    cache_info: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass
@@ -94,6 +101,7 @@ class DashboardBundle:
     timeframe: str
     params: DashboardParams
     bars: list[DashboardBar] = field(default_factory=list)
+    bar_count: int = 0
     step_ms: int = 3_600_000
     spot_available: bool = False
     spot_symbol: str | None = None
@@ -114,7 +122,63 @@ class DashboardBundle:
     updated_at_ms: int = 0
     live_open_time_ms: int | None = None
     sources_label: str = "Binance"
+    # ---- Векторизованные колоночные представления (Stage 1) ----
+    times_ms: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int64))
+    open_arr: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float64))
+    high_arr: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float64))
+    low_arr: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float64))
+    close_arr: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float64))
+    volume_arr: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float64))
+    quote_volume_arr: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.float64)
+    )
+    fut_delta_usd: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.float64)
+    )
+    spot_delta_usd: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.float64)
+    )
+    fut_cvd_usd: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float64))
+    spot_cvd_usd: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.float64)
+    )
+    fut_cvd_breaks: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=bool))
+    spot_cvd_breaks: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=bool))
+    oi_total: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float64))
+    oi_delta: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float64))
+    oi_usd_total: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.float64)
+    )
+    oi_by_exchange: dict[str, np.ndarray] = field(default_factory=dict)
+    oi_usd_by_exchange: dict[str, np.ndarray] = field(default_factory=dict)
+    oi_usd_active_exchanges: list[str] = field(default_factory=list)
+    funding_times_ms: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.int64)
+    )
+    funding_rates_pct: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.float64)
+    )
+    anchor_open_ms: int | None = None
+    premium_basis_pct: np.ndarray | None = None
+
+    def __len__(self) -> int:
+        if self.bar_count:
+            return int(self.bar_count)
+        if self.times_ms.size:
+            return int(self.times_ms.size)
+        return len(self.bars)
 
     @property
     def last_price(self) -> float | None:
+        if self.close_arr.size:
+            return float(self.close_arr[-1])
         return self.bars[-1].close if self.bars else None
+
+    def funding_rate_asof(self, ts_ms: int) -> float | None:
+        """Ставка funding, действующая на момент ``ts_ms`` (последнее событие <= ts)."""
+        if self.funding_times_ms.size == 0:
+            return None
+        idx = int(np.searchsorted(self.funding_times_ms, int(ts_ms), side="right")) - 1
+        if idx < 0 or idx >= self.funding_rates_pct.size:
+            return None
+        return float(self.funding_rates_pct[idx])

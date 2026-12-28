@@ -1,0 +1,136 @@
+"""Кэш предсозданных QColor/QPen/QBrush/QFont/QFontMetrics для CVD & OI Flow.
+
+Объекты в кэше считаются неизменяемыми: никогда не мутировать их на месте
+(например, ``setAlpha``), для полупрозрачных цветов использовать :func:`with_alpha`.
+"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPen
+
+from app.tools.cvd_oi_flow.labels import (
+    EXCHANGE_COLORS,
+    FUNDING_NEGATIVE,
+    FUNDING_POSITIVE,
+    FUT_CVD_COLOR,
+    OI_AGGREGATE_COLOR,
+    SPOT_CVD_COLOR,
+)
+from app.ui.theme import FONT_FAMILY_MONO, FONT_FAMILY_UI, PALETTE
+
+ZERO_COLOR = "#94A3B8"
+UTC_MARK_COLOR = "#CBD5E1"
+
+
+def with_alpha(color: str | QColor, alpha: int) -> QColor:
+    """Возвращает НОВЫЙ QColor с заданной альфой (не мутирует исходный)."""
+    base = QColor(color)
+    base.setAlpha(int(alpha))
+    return base
+
+
+def theme_token() -> tuple:
+    return (
+        tuple(sorted(PALETTE.items()))
+        + (FONT_FAMILY_UI, FONT_FAMILY_MONO, ZERO_COLOR, UTC_MARK_COLOR)
+    )
+
+
+class PaintStyles:
+    """Предсозданные кисти/перья/шрифты, переиспользуемые между paintEvent."""
+
+    def __init__(self) -> None:
+        self._colors: dict[str, QColor] = {}
+        self._fills: dict[tuple[str, int], QColor] = {}
+        self._pens: dict[tuple[str, float, Qt.PenStyle], QPen] = {}
+
+        self.surface_color = self.qcolor(PALETTE["surface"])
+        self.text_color = self.qcolor(PALETTE["text"])
+        self.text_secondary_color = self.qcolor(PALETTE["text_secondary"])
+        self.text_muted_color = self.qcolor(PALETTE["text_muted"])
+        self.tag_text_color = self.qcolor("#F8FAFC")
+
+        self.no_pen = QPen(Qt.PenStyle.NoPen)
+        self.no_brush = QBrush(Qt.BrushStyle.NoBrush)
+        self.tag_brush = QBrush(self.qcolor(PALETTE["text"]))
+
+        self.zone_fill = self.fill(PALETTE["text_muted"], 16)
+        self.hist_up_fill = self.fill(PALETTE["ok"], 205)
+        self.hist_down_fill = self.fill(PALETTE["err"], 205)
+        self.candle_up_fill = self.fill(PALETTE["ok"], 230)
+        self.candle_down_fill = self.fill(PALETTE["err"], 230)
+
+        self.grid_pen = self.pen(PALETTE["border"], 1.0)
+        self.frame_pen = self.pen(PALETTE["border_strong"], 1.0)
+        self.axis_grid_pen = self.pen(
+            PALETTE["border"], 1.0, Qt.PenStyle.DotLine
+        )
+        self.zone_border_pen = self.pen(
+            PALETTE["border_strong"], 1.0, Qt.PenStyle.DashLine
+        )
+        self.zero_pen = self.pen(ZERO_COLOR, 1.0, Qt.PenStyle.DashLine)
+        self.utc_pen = self.pen(UTC_MARK_COLOR, 1.0, Qt.PenStyle.DashLine)
+        self.crosshair_pen = self.pen(ZERO_COLOR, 1.0, Qt.PenStyle.DashLine)
+
+        self.candle_up_pen = self.pen(PALETTE["ok"], 1.0)
+        self.candle_down_pen = self.pen(PALETTE["err"], 1.0)
+        self.price_line_pen = self.pen(PALETTE["accent"], 1.6)
+
+        self.fund_pos_pen = self.pen(FUNDING_POSITIVE, 1.6)
+        self.fund_neg_pen = self.pen(FUNDING_NEGATIVE, 1.6)
+        self.fund_pos_transition_pen = self.pen(FUNDING_POSITIVE, 1.2)
+        self.fund_neg_transition_pen = self.pen(FUNDING_NEGATIVE, 1.2)
+        self.fund_pos_brush = QBrush(self.qcolor(FUNDING_POSITIVE))
+        self.fund_neg_brush = QBrush(self.qcolor(FUNDING_NEGATIVE))
+
+        self.mono8 = QFont(FONT_FAMILY_MONO, 8)
+        self.mono8_bold = QFont(FONT_FAMILY_MONO, 8, QFont.Weight.Bold)
+        self.mono7 = QFont(FONT_FAMILY_MONO, 7)
+        self.mono7_bold = QFont(FONT_FAMILY_MONO, 7, QFont.Weight.Bold)
+        self.ui8 = QFont(FONT_FAMILY_UI, 8)
+        self.ui10 = QFont(FONT_FAMILY_UI, 10)
+        self.ui11 = QFont(FONT_FAMILY_UI, 11)
+        self.metrics_mono8_bold = QFontMetrics(self.mono8_bold)
+        self.metrics_mono7 = QFontMetrics(self.mono7)
+
+        # Прогрев кэша для штатных линий/цветов.
+        self.pen(OI_AGGREGATE_COLOR, 1.7)
+        self.pen(OI_AGGREGATE_COLOR, 2.0)
+        self.pen(SPOT_CVD_COLOR, 1.65)
+        self.pen(FUT_CVD_COLOR, 1.65)
+        for color in EXCHANGE_COLORS.values():
+            self.pen(color, 1.25)
+            self.pen(color, 1.1)
+
+    def qcolor(self, color: str) -> QColor:
+        cached = self._colors.get(color)
+        if cached is None:
+            cached = QColor(color)
+            self._colors[color] = cached
+        return cached
+
+    def fill(self, color: str, alpha: int) -> QColor:
+        key = (color, int(alpha))
+        cached = self._fills.get(key)
+        if cached is None:
+            cached = with_alpha(color, alpha)
+            self._fills[key] = cached
+        return cached
+
+    def pen(
+        self,
+        color: str,
+        width: float,
+        style: Qt.PenStyle = Qt.PenStyle.SolidLine,
+    ) -> QPen:
+        key = (color, float(width), style)
+        cached = self._pens.get(key)
+        if cached is None:
+            cached = QPen(self.qcolor(color), float(width), style)
+            self._pens[key] = cached
+        return cached
+
+
+def build_styles() -> PaintStyles:
+    return PaintStyles()

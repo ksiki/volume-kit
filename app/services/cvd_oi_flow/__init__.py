@@ -11,8 +11,10 @@ from app.services.cvd_oi_flow.models import (
     DashboardRaw,
     FundingEvent,
 )
+from app.services.cvd_oi_flow.store import CvdOiStore, close_thread_connection
 
 __all__ = [
+    "CvdOiStore",
     "DashboardBar",
     "DashboardBundle",
     "DashboardFetchCancelled",
@@ -22,4 +24,5 @@ __all__ = [
     "DashboardRaw",
     "FundingEvent",
     "build_dashboard_bundle",
+    "close_thread_connection",
 ]

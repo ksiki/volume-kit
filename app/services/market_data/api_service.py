@@ -170,8 +170,65 @@ class MarketDataService:
                 frame = self.get_klines_latest(
                     "spot", candidate, interval, limit, cancel_check=cancel_check
                 )
-            except Exception as exc:  # noqa: BLE001 - пробуем следующий вариант
+            except Exception as exc:  # пробуем следующий вариант
                 # Не проглатываем отмену: callback может бросить своё исключение.
+                if cancel_check is not None and cancel_check():
+                    from app.services.market_data.api_models import MarketDataCancelled
+
+                    raise MarketDataCancelled(
+                        "Загрузка рыночных данных отменена"
+                    ) from exc
+                last_error = str(exc)
+                continue
+            if frame is not None and not frame.empty:
+                return SpotKlinesResult(
+                    frame=frame, spot_symbol=candidate, error=None
+                )
+            last_error = "пустой ответ"
+        return SpotKlinesResult(
+            frame=None, spot_symbol=None, error=last_error or "пустой ответ"
+        )
+
+    def get_spot_klines_window(
+        self,
+        symbol: str,
+        interval: str,
+        start_ms: int,
+        end_ms: int,
+        *,
+        limit_per_page: int = 1000,
+        max_pages: int = 12,
+        cancel_check: CancelCheck = None,
+    ) -> SpotKlinesResult:
+        """Спотовые свечи за окно ``[start_ms, end_ms]`` с пагинацией."""
+        candidates = spot_symbol_candidates(symbol)
+        info = self.get_spot_exchange_info(cancel_check=cancel_check)
+        if info.symbols:
+            ordered = [c for c in candidates if c in info.symbols]
+            if not ordered:
+                return SpotKlinesResult(
+                    frame=None,
+                    spot_symbol=None,
+                    error="спотовая пара не найдена в exchangeInfo",
+                )
+        else:
+            ordered = candidates
+
+        page_limit = max(1, min(int(limit_per_page), 1000))
+        last_error: str | None = None
+        for candidate in ordered:
+            try:
+                frame = self.get_klines_window(
+                    "spot",
+                    candidate,
+                    interval,
+                    start_ms,
+                    end_ms,
+                    limit_per_page=page_limit,
+                    max_pages=max_pages,
+                    cancel_check=cancel_check,
+                )
+            except Exception as exc:  # пробуем следующий вариант
                 if cancel_check is not None and cancel_check():
                     from app.services.market_data.api_models import MarketDataCancelled
 
@@ -269,6 +326,8 @@ class MarketDataService:
         now_ms_value: int,
         *,
         okx_inst_id: str | None = None,
+        end_ms: int | None = None,
+        max_pages: int | None = None,
         cancel_check: CancelCheck = None,
     ) -> OIHistoryResult:
         ex = str(exchange).lower()
@@ -283,20 +342,25 @@ class MarketDataService:
             str(interval).lower(),
             int(need_points),
             int(desired_start),
+            int(now_ms_value),
+            end_ms,
+            max_pages,
             _bucket(OI_TTL),
         )
 
         def _load() -> OIHistoryResult:
             from app.services.market_data.api_utils import timeframe_config
 
+            usd_series: pd.Series | None = None
             if ex == "binance":
-                series = self._client.get_binance_oi_history(
+                series, usd_series = self._client.get_binance_oi_history(
                     symbol,
                     interval,
                     need_points,
                     desired_start,
                     now_ms_value,
                     cancel_check=cancel_check,
+                    return_usd=True,
                 )
             elif ex == "bybit":
                 series = self._client.get_bybit_oi_history(
@@ -304,6 +368,8 @@ class MarketDataService:
                     str(timeframe_config(interval)["bybit"]),
                     need_points,
                     desired_start,
+                    end_ms=end_ms,
+                    max_pages=max_pages,
                     cancel_check=cancel_check,
                 )
             else:
@@ -314,12 +380,15 @@ class MarketDataService:
                         available=False,
                         error="OKX не поддерживает тикер",
                     )
-                series = self._client.get_okx_oi_history(
+                series, usd_series = self._client.get_okx_oi_history(
                     inst_id,
                     str(timeframe_config(interval)["okx"]),
                     need_points,
                     desired_start,
+                    end_ms=end_ms,
+                    max_pages=max_pages,
                     cancel_check=cancel_check,
+                    return_usd=True,
                 )
             available = isinstance(series, pd.Series) and not series.empty
             limited_before = (
@@ -333,10 +402,81 @@ class MarketDataService:
                 ),
                 available=available,
                 limited_before_ms=limited_before,
+                usd_series=usd_series if isinstance(usd_series, pd.Series) else None,
             )
 
         return self._cache.get_or_compute(
             key, OI_TTL, _load, cancel_check=cancel_check
+        )
+
+    def get_oi_latest_full(
+        self,
+        exchange: str,
+        symbol: str,
+        interval: str,
+        limit: int = 5,
+        *,
+        okx_inst_id: str | None = None,
+        cancel_check: CancelCheck = None,
+    ) -> OIHistoryResult:
+        """Последние точки OI вместе с USD-ноционалом (если биржа отдаёт)."""
+        ex = str(exchange).lower()
+        if ex not in EXCHANGE_ORDER:
+            return OIHistoryResult(
+                series=pd.Series(dtype=float), available=False, error="неизвестная биржа"
+            )
+        key = (
+            "oi_latest_full",
+            ex,
+            str(symbol).upper(),
+            str(interval).lower(),
+            int(limit),
+            _bucket(OI_LATEST_TTL),
+        )
+
+        def _load() -> OIHistoryResult:
+            from app.services.market_data.api_utils import timeframe_config
+
+            usd_series: pd.Series | None = None
+            if ex == "binance":
+                series, usd_series = self._client.get_binance_oi_latest(
+                    symbol, interval, limit, return_usd=True, cancel_check=cancel_check
+                )
+            elif ex == "bybit":
+                series = self._client.get_bybit_oi_latest(
+                    symbol,
+                    str(timeframe_config(interval)["bybit"]),
+                    limit,
+                    cancel_check=cancel_check,
+                )
+            else:
+                inst_id = okx_inst_id or to_okx_swap_inst_id(symbol)
+                if inst_id is None:
+                    return OIHistoryResult(
+                        series=pd.Series(dtype=float),
+                        available=False,
+                        error="OKX не поддерживает тикер",
+                    )
+                series, usd_series = self._client.get_okx_oi_latest(
+                    inst_id,
+                    str(timeframe_config(interval)["okx"]),
+                    limit,
+                    return_usd=True,
+                    cancel_check=cancel_check,
+                )
+            available = isinstance(series, pd.Series) and not series.empty
+            return OIHistoryResult(
+                series=(
+                    series
+                    if isinstance(series, pd.Series)
+                    else pd.Series(dtype=float)
+                ),
+                available=available,
+                usd_series=usd_series if isinstance(usd_series, pd.Series) else None,
+            )
+
+        return self._cache.get_or_compute(
+            key, OI_LATEST_TTL, _load, cancel_check=cancel_check
         )
 
 
@@ -412,10 +552,12 @@ class MarketDataService:
                 )
                 return LiveOIValue(now_ms(), value) if value is not None else None
             if ex == "bybit":
-                value = self._client.get_bybit_live_oi(
+                coin, usd = self._client.get_bybit_live_oi_pair(
                     symbol, cancel_check=cancel_check
                 )
-                return LiveOIValue(now_ms(), value) if value is not None else None
+                if coin is None:
+                    return None
+                return LiveOIValue(now_ms(), coin, usd)
             inst_id = okx_inst_id or to_okx_swap_inst_id(symbol)
             if inst_id is None:
                 return None

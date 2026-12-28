@@ -41,12 +41,13 @@ class SpotKlinesResult:
 
 @dataclass(frozen=True)
 class OIHistoryResult:
-    """История OI одной биржи."""
+    """История OI одной биржи (coin-серия + опциональный USD-ноционал)."""
 
     series: pd.Series
     available: bool
     limited_before_ms: int | None = None
     error: str | None = None
+    usd_series: pd.Series | None = None
 
 
 @dataclass(frozen=True)
@@ -63,3 +64,4 @@ class LiveOIValue:
 
     timestamp_ms: int
     value: float
+    usd_value: float | None = None

@@ -15,6 +15,9 @@ class TimeViewport:
     visible_count: float = float(DEFAULT_VIEW_BARS)
     anchor_from_end: float = 0.0
     hover_index: int | None = None
+    # Хук Stage 3: запас пустого места справа (в барах). В Stage 2 всегда 0.0
+    # и не влияет на математику view_start_end/slot_width/index_at_x.
+    right_offset_bars: float = 0.0
 
     def clamp(self, bar_count: int) -> None:
         if bar_count <= 0:

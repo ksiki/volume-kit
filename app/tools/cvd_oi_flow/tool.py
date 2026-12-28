@@ -19,6 +19,7 @@ from app.services.cvd_oi_flow.models import (
     DashboardParams,
     DashboardRaw,
 )
+from app.services.cvd_oi_flow.store import close_thread_connection
 from app.tools.cvd_oi_flow.page import CvdOiFlowPage
 from app.ui.workers.cvd_oi_flow_worker import CvdOiFlowWorker
 
@@ -37,6 +38,7 @@ def _params_from_settings(
         use_bybit=settings.oi_use_bybit,
         use_okx=settings.oi_use_okx,
         tz_offset_hours=settings.tz_offset_hours,
+        history_bars=settings.cvd_history_bars,
     )
 
 
@@ -142,8 +144,12 @@ class CvdOiFlowTool(BaseTool):
             mode=mode,
             cached_raw=cached if mode == "live" else None,
             parent=page,
+            use_cache=bool(self.context.config.current.cvd_cache_enabled),
         )
         worker.stage_changed.connect(self._on_stage)
+        worker.cached_ready.connect(
+            lambda b, r, w=worker: self._on_cached_ready(w, b, r)
+        )
         worker.finished_ok.connect(self._on_finished)
         worker.failed.connect(self._on_failed)
         worker.finished.connect(lambda w=worker: self._cleanup_worker(w))
@@ -153,6 +159,46 @@ class CvdOiFlowTool(BaseTool):
     def _on_stage(self, text: str) -> None:
         if self.is_widget_created:
             self.page.set_status_text(text, "loading")
+
+    def _on_cached_ready(
+        self, worker: CvdOiFlowWorker, bundle: object, raw: object
+    ) -> None:
+        """Показывает снимок из дискового кэша, пока идёт сетевой синк."""
+        if worker is not self._worker:
+            return
+        if not isinstance(bundle, DashboardBundle) or not isinstance(raw, DashboardRaw):
+            return
+        if not self.is_widget_created or not self._page_visible:
+            return
+        current_symbol = self.context.config.current.symbol
+        if (
+            bundle.symbol != current_symbol
+            or bundle.timeframe != self.page.current_timeframe
+        ):
+            return
+        current_params = replace(
+            self.page.current_params, timeframe=bundle.timeframe
+        )
+        if _enabled_exchanges(current_params) != tuple(raw.enabled_exchanges):
+            return
+        if current_params != bundle.params:
+            try:
+                bundle = build_dashboard_bundle(
+                    raw, current_params, include_bars=False
+                )
+            except Exception:
+                log.exception(
+                    "Не удалось пересчитать кэш CVD & OI Flow",
+                    extra={"tool": "CVD & OI Flow"},
+                )
+                return
+        key = (bundle.symbol, bundle.timeframe)
+        self._cache[key] = raw
+        self._trim_cache()
+        self._bundle = bundle
+        self.page.apply_bundle(bundle)
+        # Статус загрузки остаётся видимым до завершения сетевого синка.
+        self.page.set_loading("Кэш · обновление...")
 
     def _on_finished(self, mode: str, bundle: object, raw: object) -> None:
         if not isinstance(bundle, DashboardBundle) or not isinstance(
@@ -182,7 +228,9 @@ class CvdOiFlowTool(BaseTool):
 
         if current_params != bundle.params:
             try:
-                bundle = build_dashboard_bundle(raw, current_params)
+                bundle = build_dashboard_bundle(
+                    raw, current_params, include_bars=False
+                )
             except Exception:
                 log.exception(
                     "Не удалось пересчитать CVD & OI Flow с актуальными параметрами",
@@ -202,7 +250,7 @@ class CvdOiFlowTool(BaseTool):
                 "CVD & OI Flow %s %s: баров %d, spot=%s, OI=%s, funding=%d, источники %s",
                 bundle.symbol,
                 bundle.timeframe,
-                len(bundle.bars),
+                bundle.bar_count,
                 bundle.spot_cvd_available,
                 bundle.oi_available,
                 len(bundle.funding_events),
@@ -319,7 +367,7 @@ class CvdOiFlowTool(BaseTool):
         if cached is None:
             return False
         try:
-            bundle = build_dashboard_bundle(cached, params)
+            bundle = build_dashboard_bundle(cached, params, include_bars=False)
         except Exception:
             log.exception(
                 "Не удалось пересчитать CVD & OI Flow из кэша",
@@ -434,7 +482,7 @@ class CvdOiFlowTool(BaseTool):
         cache_key = (settings.symbol, target_tf)
         cached = self._get_cached_raw(cache_key, params)
         cache_too_small = cached is None or len(cached.fut_klines) < (
-            settings.cvd_visible_bars + 10
+            settings.cvd_history_bars + 10
         )
 
         if symbol_changed or exchanges_changed:
@@ -454,7 +502,9 @@ class CvdOiFlowTool(BaseTool):
 
         if cached is not None:
             try:
-                bundle = build_dashboard_bundle(cached, params)
+                bundle = build_dashboard_bundle(
+                    cached, params, include_bars=False
+                )
             except Exception:
                 log.exception(
                     "Ошибка пересчёта CVD & OI Flow после сохранения настроек",
@@ -484,5 +534,13 @@ class CvdOiFlowTool(BaseTool):
         self._worker = None
         shutdown_worker(worker, max(0.05, float(timeout)), label="CVD & OI Flow")
         self._cache.clear()
+        # Закрываем соединение SQLite текущего (главного) потока.
+        try:
+            close_thread_connection()
+        except Exception:
+            log.debug(
+                "Не удалось закрыть SQLite-соединение CVD & OI Flow",
+                exc_info=True,
+            )
         super().shutdown(timeout)
 
