@@ -12,12 +12,17 @@ from PySide6.QtGui import QPainter, QPolygonF
 
 from app.services.cvd_oi_flow.models import DashboardBundle
 from app.tools.cvd_oi_flow.chart_data import ChartData
+from app.tools.cvd_oi_flow.headers import (
+    PanelHeader,
+    build_panel_header,
+    layout_header_tokens,
+    oi_pct_bases,
+)
 from app.tools.cvd_oi_flow.labels import (
     EXCHANGE_COLORS,
     EXCHANGE_SHORT,
-    FUNDING_NEGATIVE,
-    FUNDING_POSITIVE,
     FUT_CVD_COLOR,
+    MIN_PANEL_HEIGHT,
     OI_AGGREGATE_COLOR,
     PANEL_WEIGHTS,
     SPOT_CVD_COLOR,
@@ -27,7 +32,6 @@ from app.tools.cvd_oi_flow.labels import (
     fmt_usd,
     format_datetime,
     format_time,
-    format_utc_time,
 )
 from app.tools.cvd_oi_flow.lod import (
     decimate_candles,
@@ -48,20 +52,58 @@ from app.tools.cvd_oi_flow.scaling import (
     value_to_y,
     values_to_y,
     y_bounds_np,
+    y_to_value,
 )
 from app.ui.theme import PALETTE
 
 log = logging.getLogger(__name__)
 
 MARGIN_LEFT = 10.0
-MARGIN_RIGHT = 84.0
+MARGIN_RIGHT = 96.0
 MARGIN_TOP = 10.0
 MARGIN_BOTTOM = 26.0
 PANEL_GAP = 6.0
 
 
+def _distribute_heights(
+    keys: list[str],
+    weights: dict[str, float],
+    usable: float,
+    min_height: float,
+) -> dict[str, float]:
+    """Water-filling: пропорционально весам, но каждая панель >= min_height."""
+    unfixed = list(keys)
+    fixed: dict[str, float] = {}
+    remaining = usable
+    while unfixed:
+        total_weight = sum(weights.get(key, 0.15) for key in unfixed) or 1.0
+        proposed = {
+            key: remaining * weights.get(key, 0.15) / total_weight
+            for key in unfixed
+        }
+        small = [key for key, height in proposed.items() if height < min_height]
+        if not small:
+            fixed.update(proposed)
+            break
+        if len(small) == len(unfixed):
+            share = remaining / len(unfixed)
+            for key in unfixed:
+                fixed[key] = share
+            break
+        for key in small:
+            fixed[key] = min_height
+            remaining -= min_height
+        unfixed = [key for key in unfixed if key not in fixed]
+    return fixed
+
+
 def compute_panel_rects(
-    width: float, height: float, keys: list[str]
+    width: float,
+    height: float,
+    keys: list[str],
+    *,
+    weights: dict[str, float] | None = None,
+    min_panel_height: float | None = None,
 ) -> list[tuple[str, QRectF]]:
     if not keys:
         return []
@@ -75,12 +117,23 @@ def compute_panel_rects(
         return []
     total_gap = PANEL_GAP * (len(keys) - 1)
     usable = max(10.0, available - total_gap)
-    total_weight = sum(PANEL_WEIGHTS.get(key, 0.15) for key in keys) or 1.0
+    weight_map = weights if weights else PANEL_WEIGHTS
+    raw_weights = {
+        key: max(1e-6, float(weight_map.get(key, 0.15))) for key in keys
+    }
+    min_h = (
+        float(min_panel_height)
+        if min_panel_height is not None
+        else float(MIN_PANEL_HEIGHT)
+    )
+    if usable <= min_h * len(keys) or min_h <= 0.0:
+        heights = {key: usable / len(keys) for key in keys}
+    else:
+        heights = _distribute_heights(keys, raw_weights, usable, min_h)
     rects: list[tuple[str, QRectF]] = []
     cursor = top
     for index, key in enumerate(keys):
-        weight = PANEL_WEIGHTS.get(key, 0.15)
-        height_i = usable * weight / total_weight
+        height_i = heights.get(key, usable / len(keys))
         if index == len(keys) - 1:
             height_i = max(10.0, bottom - cursor)
         rects.append((key, QRectF(left, cursor, rect_width, height_i)))
@@ -112,6 +165,11 @@ class RenderContext:
     widget_width: int
     widget_height: int
     header_provider: object | None = None
+    # Транзиентные поля overlay-отрисовки (заполняет chart_widget).
+    readout_index: int = -1
+    hover_panel: str | None = None
+    hover_pos: QPointF | None = None
+    jump_rect: QRectF | None = None
     resolved_ranges: dict[str, tuple[float, float]] = field(
         default_factory=dict
     )
@@ -144,41 +202,88 @@ class RenderContext:
         return result
 
 
-def _resolve_legend(ctx: RenderContext, panel_key: str, default):
+def _resolve_header(ctx: RenderContext, panel_key: str) -> PanelHeader | None:
     provider = ctx.header_provider
-    if provider is None:
-        return default
+    if provider is not None:
+        try:
+            override = provider(ctx, panel_key)  # type: ignore[operator]
+        except Exception:
+            log.exception("Ошибка header_provider CVD & OI Flow")
+            override = None
+        if override is not None:
+            return override
+    index = ctx.readout_index
+    if not (0 <= index < ctx.n):
+        index = ctx.n - 1
+    if index < 0:
+        return None
     try:
-        override = provider(ctx, panel_key)  # type: ignore[operator]
+        return build_panel_header(
+            ctx.data,
+            ctx.bundle,
+            panel_key,
+            index,
+            first=ctx.first,
+            last=ctx.last,
+            price_mode=ctx.price_mode,
+            oi_mode=ctx.oi_mode,
+            oi_show_exchanges=ctx.oi_show_exchanges,
+        )
     except Exception:
-        log.exception("Ошибка header_provider CVD & OI Flow")
-        return default
-    return override if override is not None else default
+        log.exception("Ошибка сборки инлайн-заголовка CVD & OI Flow")
+        return None
+
+
+def format_panel_value(
+    panel_key: str,
+    value: float,
+    *,
+    low: float,
+    high: float,
+    oi_mode: str = "line",
+    oi_show_exchanges: bool = False,
+) -> str:
+    """Формат значения Y-бейджа crosshair под конкретную панель."""
+    if panel_key == "price":
+        step = nice_step(float(high) - float(low), 5)
+        return fmt_price(float(value), step)
+    if panel_key == "oi":
+        if oi_mode == "delta":
+            return fmt_oi(value, signed=True)
+        if oi_show_exchanges:
+            return fmt_pct(value, 2)
+        return fmt_oi(value, signed=False)
+    if panel_key in ("spot_cvd", "fut_cvd"):
+        return fmt_usd(value, signed=True)
+    if panel_key == "funding":
+        return fmt_rate(value)
+    step = nice_step(float(high) - float(low), 5)
+    return fmt_price(float(value), step)
 
 
 def draw_placeholder(
     painter: QPainter,
     rect: QRectF,
     message: str,
-    title: str,
-    styles: PaintStyles,
+    title: str = "",
+    styles: PaintStyles | None = None,
 ) -> None:
+    """Заглушка панели без данных (заголовок рисует overlay, не base)."""
+    if styles is None:
+        return
     painter.save()
     painter.fillRect(rect, styles.surface_color)
     painter.setPen(styles.frame_pen)
     painter.setBrush(styles.no_brush)
     painter.drawRect(rect)
-    if title:
-        painter.setFont(styles.mono8_bold)
-        painter.setPen(styles.text_secondary_color)
-        painter.drawText(
-            QRectF(rect.left() + 6, rect.top() + 3, rect.width() - 12, 14),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            title,
-        )
     painter.setFont(styles.ui10)
     painter.setPen(styles.text_muted_color)
-    painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, message)
+    body = rect.adjusted(8, 18, -8, -8)
+    painter.drawText(
+        body,
+        Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+        message,
+    )
     painter.restore()
 
 
@@ -191,12 +296,14 @@ def draw_frame(
     styles: PaintStyles,
     *,
     zero_line: bool = False,
+    right_room: float | None = None,
 ) -> None:
     painter.save()
     painter.fillRect(rect, styles.surface_color)
     step = nice_step(high - low, 5)
     start = math.floor(low / step) * step
     painter.setFont(styles.mono8)
+    label_width = float(right_room) if right_room is not None else MARGIN_RIGHT - 10.0
     value = start
     guard = 0
     while value <= high + step * 0.5 and guard < 64:
@@ -207,7 +314,12 @@ def draw_frame(
             painter.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y))
             painter.setPen(styles.text_muted_color)
             painter.drawText(
-                QRectF(rect.right() + 6, y - 8, MARGIN_RIGHT - 10, 16),
+                QRectF(
+                    rect.right() + 6,
+                    y - 8,
+                    max(10.0, label_width),
+                    16,
+                ),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                 formatter(value, step),
             )
@@ -224,47 +336,179 @@ def draw_frame(
     painter.restore()
 
 
-def draw_title_legend(
-    painter: QPainter,
-    rect: QRectF,
-    title: str,
-    legend: list[tuple[str, str]] | None,
-    styles: PaintStyles,
+def _axis_room(ctx: RenderContext, rect: QRectF) -> float:
+    return max(10.0, float(ctx.widget_width) - float(rect.right()) - 10.0)
+
+
+def draw_inline_headers(painter: QPainter, ctx: RenderContext) -> None:
+    """Инлайн-заголовки всех видимых панелей (только overlay, не base)."""
+    for key, rect in ctx.panels:
+        header = _resolve_header(ctx, key)
+        if header is None:
+            continue
+        _draw_header(painter, ctx, rect, header)
+
+
+def _draw_header(
+    painter: QPainter, ctx: RenderContext, rect: QRectF, header: PanelHeader
 ) -> None:
-    painter.save()
-    painter.setFont(styles.mono8_bold)
-    painter.setPen(styles.text_secondary_color)
-    metrics = styles.metrics_mono8_bold
-    x = rect.left() + 6.0
-    y = rect.top() + 4.0
-    title_width = metrics.horizontalAdvance(title)
-    painter.drawText(
-        QRectF(x, y, title_width + 4, 14),
-        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-        title,
-    )
-    cursor = x + title_width + 12.0
-    if not legend:
-        painter.restore()
+    styles = ctx.styles
+    title_fm = styles.metrics_mono8_bold
+    token_fm = styles.metrics_mono7
+    available = rect.width() - 12.0
+    if available <= 24.0:
         return
-    painter.setFont(styles.mono7)
-    small = styles.metrics_mono7
-    for text, color in legend:
-        text_w = small.horizontalAdvance(text)
-        if cursor + 14 + text_w > rect.right() - 6:
-            break
-        painter.setPen(styles.pen(color, 1.5))
-        painter.drawLine(
-            QPointF(cursor, y + 7.0), QPointF(cursor + 9.0, y + 7.0)
+    x0 = rect.left() + 6.0
+    y0 = rect.top() + 4.0
+    title_width = float(title_fm.horizontalAdvance(header.title))
+    if title_width > available:
+        return
+    token_texts = [token.text for token in header.tokens]
+    widths = [float(token_fm.horizontalAdvance(text)) for text in token_texts]
+    count, remaining = layout_header_tokens(
+        title_width, list(zip(token_texts, widths)), available
+    )
+    drawn: list[tuple[str, str, float]] = []
+    cursor = x0 + title_width + 12.0
+    for index in range(count):
+        text = token_texts[index]
+        width = widths[index]
+        if index > 0:
+            cursor += 10.0
+        drawn.append((text, header.tokens[index].color, width))
+        cursor += width
+    if count < len(token_texts) and remaining >= 24.0:
+        elided = token_fm.elidedText(
+            token_texts[count],
+            Qt.TextElideMode.ElideRight,
+            int(max(16.0, remaining)),
         )
-        cursor += 12.0
-        painter.setPen(styles.text_muted_color)
+        if elided and elided != "…":
+            gap = 10.0 if drawn else 0.0
+            elided_w = float(token_fm.horizontalAdvance(elided))
+            if cursor + gap + elided_w <= x0 + available:
+                cursor += gap
+                drawn.append((elided, header.tokens[count].color, elided_w))
+                cursor += elided_w
+    pill_w = max(title_width, cursor - x0) + 10.0
+    pill_w = min(pill_w, rect.width() - 4.0)
+    pill = QRectF(x0 - 4.0, y0 - 1.0, pill_w, 16.0)
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setPen(styles.header_pill_pen)
+    painter.setBrush(styles.header_pill_fill)
+    painter.drawRoundedRect(pill, 3.0, 3.0)
+    painter.setPen(styles.text_secondary_color)
+    painter.setFont(styles.mono8_bold)
+    painter.drawText(
+        QRectF(x0, y0, title_width + 4.0, 14.0),
+        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+        header.title,
+    )
+    painter.setFont(styles.mono7)
+    cursor = x0 + title_width + 12.0
+    for index, (text, color, width) in enumerate(drawn):
+        if index > 0:
+            cursor += 10.0
+        painter.setPen(styles.qcolor(color))
         painter.drawText(
-            QRectF(cursor, y, text_w + 4, 14),
+            QRectF(cursor, y0, width + 4.0, 14.0),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             text,
         )
-        cursor += text_w + 10.0
+        cursor += width
+    painter.restore()
+
+
+def _draw_manual_indicator(
+    painter: QPainter, rect: QRectF, styles: PaintStyles
+) -> None:
+    """Маленький dim-индикатор «M» ручного Y-масштаба в углу панели."""
+    size = 14.0
+    pill = QRectF(rect.right() - size - 4.0, rect.top() + 4.0, size, 13.0)
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setPen(styles.header_pill_pen)
+    painter.setBrush(styles.manual_pill_fill)
+    painter.drawRoundedRect(pill, 3.0, 3.0)
+    painter.setPen(styles.text_muted_color)
+    painter.setFont(styles.mono7_bold)
+    painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, "M")
+    painter.restore()
+
+
+def _draw_last_price_tag(
+    painter: QPainter,
+    ctx: RenderContext,
+    rect: QRectF,
+    low: float,
+    high: float,
+    value: float,
+) -> None:
+    """Пунктир last-price + компактный бейдж на правой оси (с указателем)."""
+    if not math.isfinite(value):
+        return
+    styles = ctx.styles
+    y = value_to_y(value, rect, low, high)
+    inside = rect.top() <= y <= rect.bottom()
+    edge_y = y if inside else (rect.top() if y < rect.top() else rect.bottom())
+    tag_h = 15.0
+    clamped_y = max(rect.top() + tag_h / 2.0, min(rect.bottom() - tag_h / 2.0, y))
+    tag_x = rect.right() + 3.0
+    room = max(28.0, float(ctx.widget_width) - tag_x - 2.0)
+    step = nice_step(high - low, 5)
+    text = fmt_price(value, step)
+    fm = styles.metrics_mono7_bold
+    tag_w = min(max(40.0, fm.horizontalAdvance(text) + 10.0), room)
+    tag = QRectF(tag_x, clamped_y - tag_h / 2.0, tag_w, tag_h)
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setPen(styles.pen(PALETTE["accent"], 1.0, Qt.PenStyle.DashLine))
+    painter.drawLine(
+        QPointF(rect.left(), edge_y), QPointF(rect.right(), edge_y)
+    )
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(styles.last_tag_fill)
+    painter.drawRoundedRect(tag, 2.0, 2.0)
+    arrow = QPolygonF()
+    if not inside:
+        if y < rect.top():
+            arrow.append(QPointF(tag.left() + 4.0, tag.top() - 1.0))
+            arrow.append(QPointF(tag.left() + 9.0, tag.center().y()))
+            arrow.append(QPointF(tag.left() + 14.0, tag.top() - 1.0))
+        else:
+            arrow.append(QPointF(tag.left() + 4.0, tag.bottom() + 1.0))
+            arrow.append(QPointF(tag.left() + 9.0, tag.center().y()))
+            arrow.append(QPointF(tag.left() + 14.0, tag.bottom() + 1.0))
+    else:
+        arrow.append(QPointF(tag.left(), tag.center().y()))
+        arrow.append(QPointF(tag.left() - 4.0, tag.top() + 3.0))
+        arrow.append(QPointF(tag.left() - 4.0, tag.bottom() - 3.0))
+    painter.setBrush(styles.last_tag_fill)
+    painter.drawPolygon(arrow)
+    painter.setPen(styles.tag_text_color)
+    painter.setFont(styles.mono7_bold)
+    shown = fm.elidedText(
+        text, Qt.TextElideMode.ElideRight, int(max(10.0, tag_w - 8.0))
+    )
+    painter.drawText(tag, Qt.AlignmentFlag.AlignCenter, shown)
+    painter.restore()
+
+
+def _draw_jump_button(painter: QPainter, ctx: RenderContext) -> None:
+    rect = ctx.jump_rect
+    if rect is None:
+        return
+    styles = ctx.styles
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(styles.jump_fill)
+    radius = min(rect.width(), rect.height()) / 2.0
+    painter.drawRoundedRect(rect, radius, radius)
+    painter.setPen(styles.tag_text_color)
+    painter.setFont(styles.mono8_bold)
+    painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "»")
     painter.restore()
 
 
@@ -307,36 +551,100 @@ def draw_time_axis(painter: QPainter, ctx: RenderContext) -> None:
 
 
 def draw_crosshair(
-    painter: QPainter, ctx: RenderContext, hover_index: int | None
+    painter: QPainter,
+    ctx: RenderContext,
+    hover_index: int | None,
+    *,
+    hover_pos: QPointF | None = None,
+    hover_panel: str | None = None,
 ) -> None:
-    if hover_index is None or not (0 <= hover_index < ctx.n):
-        return
-    if not (ctx.first <= hover_index <= ctx.last):
-        return
-    data = ctx.data
-    styles = ctx.styles
+    """Полный X+Y crosshair: X-линия/дата-пилюля и Y-линия/бейдж значения.
+
+    Y-часть рисуется даже когда hover_index is None (курсор в правом
+    future-паддинге) — достаточно hover_pos и hover_panel.
+    """
     panels = ctx.panels
-    painter.save()
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    x = ctx.x_of(hover_index)
+    if not panels:
+        return
+    styles = ctx.styles
     top = panels[0][1].top()
     bottom = panels[-1][1].bottom()
-    painter.setPen(styles.crosshair_pen)
-    painter.drawLine(QPointF(x, top), QPointF(x, bottom))
-    tz = ctx.bundle.params.tz_offset_hours
-    text = format_datetime(int(data.times_ms[hover_index]), tz)
-    tag_w = 132.0
-    tag = QRectF(x - tag_w / 2, bottom + 2, tag_w, 16)
-    tag.moveLeft(
-        max(ctx.left, min(tag.left(), ctx.widget_width - tag_w - 2))
-    )
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(styles.tag_brush)
-    painter.drawRoundedRect(tag, 3, 3)
-    painter.setBrush(styles.no_brush)
-    painter.setPen(styles.tag_text_color)
-    painter.setFont(styles.mono8)
-    painter.drawText(tag, Qt.AlignmentFlag.AlignCenter, text)
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    if (
+        hover_index is not None
+        and 0 <= hover_index < ctx.n
+        and ctx.first <= hover_index <= ctx.last
+    ):
+        data = ctx.data
+        x = ctx.x_of(hover_index)
+        painter.setPen(styles.crosshair_pen)
+        painter.drawLine(QPointF(x, top), QPointF(x, bottom))
+        tz = ctx.bundle.params.tz_offset_hours
+        text = format_datetime(int(data.times_ms[hover_index]), tz)
+        fm = styles.metrics_mono8
+        tag_w = float(fm.horizontalAdvance(text)) + 14.0
+        tag = QRectF(x - tag_w / 2.0, bottom + 2.0, tag_w, 16.0)
+        tag.moveLeft(
+            max(float(ctx.left), min(tag.left(), float(ctx.widget_width) - tag_w - 2.0))
+        )
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(styles.tag_brush)
+        painter.drawRoundedRect(tag, 3.0, 3.0)
+        painter.setBrush(styles.no_brush)
+        painter.setPen(styles.tag_text_color)
+        painter.setFont(styles.mono8)
+        painter.drawText(tag, Qt.AlignmentFlag.AlignCenter, text)
+    if hover_panel is not None and hover_pos is not None:
+        rect = None
+        for key, candidate in panels:
+            if key == hover_panel:
+                rect = candidate
+                break
+        bounds = ctx.resolved_ranges.get(hover_panel)
+        if rect is not None and bounds is not None:
+            low, high = bounds
+            y = max(rect.top() + 1.0, min(rect.bottom() - 1.0, float(hover_pos.y())))
+            painter.setPen(styles.crosshair_pen)
+            painter.drawLine(
+                QPointF(rect.left(), y), QPointF(rect.right(), y)
+            )
+            value = y_to_value(y, rect, low, high)
+            text = format_panel_value(
+                hover_panel,
+                value,
+                low=low,
+                high=high,
+                oi_mode=ctx.oi_mode,
+                oi_show_exchanges=ctx.oi_show_exchanges,
+            )
+            fm = styles.metrics_mono7_bold
+            badge_w = max(
+                44.0,
+                min(
+                    float(ctx.widget_width) - float(rect.right()) - 4.0,
+                    float(fm.horizontalAdvance(text)) + 12.0,
+                ),
+            )
+            badge_h = 16.0
+            bx = float(rect.right()) + 2.0
+            by = max(
+                float(rect.top()),
+                min(float(rect.bottom()) - badge_h, y - badge_h / 2.0),
+            )
+            badge = QRectF(bx, by, badge_w, badge_h)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(styles.tag_brush)
+            painter.drawRoundedRect(badge, 3.0, 3.0)
+            painter.setBrush(styles.no_brush)
+            painter.setPen(styles.tag_text_color)
+            painter.setFont(styles.mono7_bold)
+            shown = fm.elidedText(
+                text,
+                Qt.TextElideMode.ElideRight,
+                int(max(10.0, badge_w - 8.0)),
+            )
+            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, shown)
     painter.restore()
 
 
@@ -432,10 +740,13 @@ def draw_price(painter: QPainter, ctx: RenderContext, rect: QRectF) -> None:
         return
     low, high = bounds
     draw_frame(
-        painter, rect, low, high, lambda v, step: fmt_price(v, step), styles
-    )
-    draw_title_legend(
-        painter, rect, "Price", _resolve_legend(ctx, "price", None), styles
+        painter,
+        rect,
+        low,
+        high,
+        lambda v, step: fmt_price(v, step),
+        styles,
+        right_room=_axis_room(ctx, rect),
     )
     idx = np.arange(ctx.edge_first, ctx.edge_last + 1, dtype=np.int64)
     xs = ctx.xs_of(idx)
@@ -500,17 +811,10 @@ def draw_price(painter: QPainter, ctx: RenderContext, rect: QRectF) -> None:
                     styles,
                 )
     painter.restore()
-    if data.live_index is not None and data.live_index == last:
-        progress = max(0, min(100, round(data.live_progress * 100.0)))
-        painter.save()
-        painter.setFont(styles.mono7_bold)
-        painter.setPen(styles.text_color)
-        painter.drawText(
-            QRectF(rect.right() - 78, rect.top() + 3, 72, 14),
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-            f"LIVE {progress}%",
-        )
-        painter.restore()
+    if ctx.n > 0:
+        last_close = float(data.close[ctx.n - 1])
+        if math.isfinite(last_close):
+            _draw_last_price_tag(painter, ctx, rect, low, high, last_close)
 
 
 def draw_oi_zone(painter: QPainter, ctx: RenderContext, rect: QRectF) -> None:
@@ -585,13 +889,7 @@ def draw_oi_absolute(
         high,
         lambda v, step: fmt_oi(v, signed=False),
         styles,
-    )
-    draw_title_legend(
-        painter,
-        rect,
-        "OI",
-        _resolve_legend(ctx, "oi", [("Aggregate", OI_AGGREGATE_COLOR)]),
-        styles,
+        right_room=_axis_room(ctx, rect),
     )
     draw_oi_zone(painter, ctx, rect)
     draw_series_line(
@@ -613,35 +911,10 @@ def draw_oi_pct_lines(
     data = ctx.data
     styles = ctx.styles
     first, last = ctx.first, ctx.last
-    active = list(ctx.bundle.oi_active_exchanges) if ctx.bundle else []
-    definitions: list[tuple[str, str | None, str, float]] = [
-        ("Aggregate", None, OI_AGGREGATE_COLOR, 2.0)
-    ]
-    for ex in active:
-        definitions.append(
-            (
-                EXCHANGE_SHORT.get(ex, ex),
-                ex,
-                EXCHANGE_COLORS.get(ex, PALETTE["text_muted"]),
-                1.25,
-            )
-        )
+    series = oi_pct_bases(data, ctx.bundle, first, last)
     transformed: list[tuple[str, np.ndarray, str, float]] = []
     collected: list[np.ndarray] = []
-    for label, exchange, color, width in definitions:
-        source = data.oi_series(exchange)
-        window = source[first:last + 1]
-        if window.size == 0:
-            continue
-        positive = np.isfinite(window) & (window > 0.0)
-        if not positive.any():
-            continue
-        base = float(window[int(np.argmax(positive))])
-        if base <= 0.0:
-            continue
-        full = np.full(data.n, np.nan, dtype=np.float64)
-        finite_mask = np.isfinite(source)
-        full[finite_mask] = (source[finite_mask] / base - 1.0) * 100.0
+    for label, _exchange, color, width, _base, full in series:
         series_values = full[first:last + 1]
         series_values = series_values[np.isfinite(series_values)]
         if series_values.size == 0:
@@ -670,16 +943,7 @@ def draw_oi_pct_lines(
         lambda v, step: fmt_pct(v, 2),
         styles,
         zero_line=True,
-    )
-    default_legend = [
-        (label, color) for label, _arr, color, _w in transformed
-    ]
-    draw_title_legend(
-        painter,
-        rect,
-        "OI Δ%",
-        _resolve_legend(ctx, "oi", default_legend),
-        styles,
+        right_room=_axis_room(ctx, rect),
     )
     draw_oi_zone(painter, ctx, rect)
     for _label, full, color, width in transformed:
@@ -747,11 +1011,7 @@ def draw_oi_delta(painter: QPainter, ctx: RenderContext, rect: QRectF) -> None:
         lambda v, step: fmt_oi(v, signed=True),
         styles,
         zero_line=True,
-    )
-    legend = [("ΔOI", OI_AGGREGATE_COLOR)]
-    legend.extend((label, color) for label, _d, color in exchange_series)
-    draw_title_legend(
-        painter, rect, "OI Δ", _resolve_legend(ctx, "oi", legend), styles
+        right_room=_axis_room(ctx, rect),
     )
     draw_oi_zone(painter, ctx, rect)
     zero_y = value_to_y(0.0, rect, low, high)
@@ -848,9 +1108,7 @@ def draw_cvd(
         lambda v, step: fmt_usd(v, signed=True),
         styles,
         zero_line=True,
-    )
-    draw_title_legend(
-        painter, rect, title, _resolve_legend(ctx, key, None), styles
+        right_room=_axis_room(ctx, rect),
     )
     if str(ctx.bundle.params.cvd_mode).lower() == "utc":
         start_i = max(1, first)
@@ -934,36 +1192,8 @@ def draw_funding(painter: QPainter, ctx: RenderContext, rect: QRectF) -> None:
         lambda v, step_: fmt_pct(v, 4, signed=False),
         styles,
         zero_line=True,
+        right_room=_axis_room(ctx, rect),
     )
-    legend: list[tuple[str, str]] = []
-    if bundle.live_funding_rate_pct is not None:
-        live = float(bundle.live_funding_rate_pct)
-        legend.append(
-            (
-                "Live " + fmt_rate(live),
-                FUNDING_POSITIVE if live >= 0 else FUNDING_NEGATIVE,
-            )
-        )
-    if bundle.next_funding_time_ms:
-        legend.append(
-            (
-                "next " + format_utc_time(bundle.next_funding_time_ms),
-                PALETTE["text_muted"],
-            )
-        )
-    draw_title_legend(
-        painter, rect, "Funding Rate", _resolve_legend(ctx, "funding", legend), styles
-    )
-    zero_y = value_to_y(0.0, rect, low, high)
-    painter.save()
-    painter.setFont(styles.mono7)
-    painter.setPen(styles.text_muted_color)
-    painter.drawText(
-        QRectF(rect.right() - 58, zero_y - 14, 54, 12),
-        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-        "0.000%",
-    )
-    painter.restore()
     left = rect.left()
     seg_x1 = times_to_x_float(
         step.seg_starts, data.times_ms, step_ms, ctx.start, ctx.slot, left
@@ -1020,23 +1250,15 @@ def draw_funding(painter: QPainter, ctx: RenderContext, rect: QRectF) -> None:
     if lod.trans_x.size:
         y_from = values_to_y(lod.trans_from, top, height, low, high)
         y_to = values_to_y(lod.trans_to, top, height, low, high)
-        t_pos: list[QLineF] = []
-        t_neg: list[QLineF] = []
+        transitions: list[QLineF] = []
         for j in range(lod.trans_x.size):
             x = float(lod.trans_x[j])
             if x < left or x > rect.right():
                 continue
-            line = QLineF(x, float(y_from[j]), x, float(y_to[j]))
-            if lod.trans_to[j] >= 0:
-                t_pos.append(line)
-            else:
-                t_neg.append(line)
-        if t_pos:
-            painter.setPen(styles.fund_pos_transition_pen)
-            painter.drawLines(t_pos)
-        if t_neg:
-            painter.setPen(styles.fund_neg_transition_pen)
-            painter.drawLines(t_neg)
+            transitions.append(QLineF(x, float(y_from[j]), x, float(y_to[j])))
+        if transitions:
+            painter.setPen(styles.fund_transition_pen)
+            painter.drawLines(transitions)
     if lod.marker_x.size:
         y_m = values_to_y(lod.marker_rates, top, height, low, high)
         painter.setPen(Qt.PenStyle.NoPen)
@@ -1071,6 +1293,8 @@ def paint_base(painter: QPainter, ctx: RenderContext) -> None:
             draw_cvd(painter, ctx, rect, key)
         elif key == "funding":
             draw_funding(painter, ctx, rect)
+        if not ctx.scale_for(key).auto:
+            _draw_manual_indicator(painter, rect, ctx.styles)
     draw_time_axis(painter, ctx)
     painter.restore()
 
@@ -1080,11 +1304,16 @@ def paint_overlay(
     ctx: RenderContext,
     hover_index: int | None,
     overlay_painters=None,
+    *,
+    hover_pos: QPointF | None = None,
+    hover_panel: str | None = None,
 ) -> None:
-    """Оверлей поверх кэшированной базы: Stage 4 хуки -> crosshair.
+    """Оверлей поверх кэшированной базы: заголовки -> Stage 4 -> crosshair.
 
-    Порядок Z: база -> overlay_painters -> crosshair -> дочерний tooltip.
+    Порядок Z: база -> инлайн-заголовки -> overlay_painters -> crosshair ->
+    jump-кнопка -> дочерний tooltip (Qt).
     """
+    draw_inline_headers(painter, ctx)
     for callback in overlay_painters or ():
         painter.save()
         try:
@@ -1093,4 +1322,11 @@ def paint_overlay(
             log.exception("Ошибка overlay-отрисовки CVD & OI Flow")
         finally:
             painter.restore()
-    draw_crosshair(painter, ctx, hover_index)
+    draw_crosshair(
+        painter,
+        ctx,
+        hover_index,
+        hover_pos=hover_pos,
+        hover_panel=hover_panel,
+    )
+    _draw_jump_button(painter, ctx)

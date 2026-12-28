@@ -2,6 +2,7 @@
 
 import copy
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -76,6 +77,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "CVD_SHOW_FUT_CVD": True,
     "CVD_SHOW_FUNDING": True,
     "CVD_LIVE_ENABLED": True,
+    # Веса высот панелей CVD & OI Flow (нормализованная сумма = 1.0)
+    "CVD_PANEL_WEIGHTS": {
+        "price": 0.32,
+        "oi": 0.17,
+        "spot_cvd": 0.20,
+        "fut_cvd": 0.20,
+        "funding": 0.11,
+    },
     # Веб-инструменты Coinglass: дополнительные query-параметры ссылки
     "LIQ_HEATMAP_QUERY": "",
     "OB_HEATMAP_QUERY": "",
@@ -157,6 +166,38 @@ def _parse_scale_rules(raw: list[list[Any]]) -> list[tuple[float, int]]:
         limit_val = float("inf") if limit is None or str(limit).lower() == "inf" else float(limit)
         rules.append((limit_val, int(step)))
     return rules
+
+
+_PANEL_WEIGHT_KEYS: tuple[str, ...] = (
+    "price",
+    "oi",
+    "spot_cvd",
+    "fut_cvd",
+    "funding",
+)
+_PANEL_WEIGHT_MIN = 0.05
+_PANEL_WEIGHT_MAX = 0.60
+
+
+def _parse_panel_weights(raw: Any) -> dict[str, float]:
+    """Нормализует CVD_PANEL_WEIGHTS: clamp [0.05, 0.60] и сумма строго 1.0."""
+    defaults: dict[str, float] = DEFAULT_CONFIG["CVD_PANEL_WEIGHTS"]
+    values: dict[str, float] = {}
+    for key in _PANEL_WEIGHT_KEYS:
+        candidate: Any = None
+        if isinstance(raw, dict) and key in raw:
+            candidate = raw[key]
+        try:
+            number = float(candidate) if candidate is not None else float(defaults[key])
+        except (TypeError, ValueError):
+            number = float(defaults[key])
+        if not math.isfinite(number):
+            number = float(defaults[key])
+        values[key] = min(_PANEL_WEIGHT_MAX, max(_PANEL_WEIGHT_MIN, number))
+    total = sum(values.values())
+    if total <= 0.0:
+        return {key: float(defaults[key]) for key in _PANEL_WEIGHT_KEYS}
+    return {key: round(values[key] / total, 6) for key in _PANEL_WEIGHT_KEYS}
 
 
 def _parse_watchlist(raw: Any, symbol: str) -> list[str]:
@@ -275,6 +316,7 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
         "CVD_SHOW_FUT_CVD": bool(merged["CVD_SHOW_FUT_CVD"]),
         "CVD_SHOW_FUNDING": bool(merged["CVD_SHOW_FUNDING"]),
         "CVD_LIVE_ENABLED": bool(merged["CVD_LIVE_ENABLED"]),
+        "CVD_PANEL_WEIGHTS": _parse_panel_weights(merged.get("CVD_PANEL_WEIGHTS")),
         "LIQ_HEATMAP_QUERY": _normalize_query(merged["LIQ_HEATMAP_QUERY"]),
         "OB_HEATMAP_QUERY": _normalize_query(merged["OB_HEATMAP_QUERY"]),
     }
@@ -324,6 +366,7 @@ class AppSettings:
     cvd_show_fut_cvd: bool
     cvd_show_funding: bool
     cvd_live_enabled: bool
+    cvd_panel_weights: dict[str, float]
     raw: dict[str, Any]
 
     @classmethod
@@ -375,6 +418,9 @@ class AppSettings:
             cvd_show_fut_cvd=bool(merged["CVD_SHOW_FUT_CVD"]),
             cvd_show_funding=bool(merged["CVD_SHOW_FUNDING"]),
             cvd_live_enabled=bool(merged["CVD_LIVE_ENABLED"]),
+            cvd_panel_weights=_parse_panel_weights(
+                merged.get("CVD_PANEL_WEIGHTS")
+            ),
             raw=merged,
         )
 

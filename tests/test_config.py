@@ -6,6 +6,8 @@ import copy
 import json
 from pathlib import Path
 
+import pytest
+
 from app.core.config import (
     DEFAULT_CONFIG,
     AppSettings,
@@ -102,6 +104,68 @@ def test_load_or_create_config_cleans_stale_oi_keys(tmp_path) -> None:
     ]
     assert "OI_DEFAULT_TIMEFRAME" not in on_disk
     assert "OI_SHOW_FEED" not in on_disk
+
+
+def test_cvd_panel_weights_defaults_and_normalization() -> None:
+    from app.tools.cvd_oi_flow.labels import PANEL_WEIGHTS
+
+    # Единые нормализованные дефолты в config.py и labels.py.
+    assert DEFAULT_CONFIG["CVD_PANEL_WEIGHTS"] == PANEL_WEIGHTS
+    assert sum(PANEL_WEIGHTS.values()) == pytest.approx(1.0)
+    assert PANEL_WEIGHTS == {
+        "price": 0.32,
+        "oi": 0.17,
+        "spot_cvd": 0.20,
+        "fut_cvd": 0.20,
+        "funding": 0.11,
+    }
+
+    clean = normalize_config(copy.deepcopy(DEFAULT_CONFIG))
+    assert sum(clean["CVD_PANEL_WEIGHTS"].values()) == pytest.approx(1.0)
+    assert clean["CVD_PANEL_WEIGHTS"]["price"] == pytest.approx(0.32)
+
+    # Произвольные значения: clamp [0.05, 0.60] и нормализация суммы к 1.0.
+    raw = copy.deepcopy(DEFAULT_CONFIG)
+    raw["CVD_PANEL_WEIGHTS"] = {
+        "price": 10.0,       # -> 0.60
+        "oi": 0.0,           # -> 0.05
+        "spot_cvd": -3.0,    # -> 0.05
+        "fut_cvd": 0.30,
+        "funding": "bad",    # -> дефолт 0.11
+        "unknown": 0.5,      # отбрасывается
+    }
+    weights = normalize_config(raw)["CVD_PANEL_WEIGHTS"]
+    assert set(weights) == {"price", "oi", "spot_cvd", "fut_cvd", "funding"}
+    assert sum(weights.values()) == pytest.approx(1.0, abs=1e-5)
+    assert weights["price"] == pytest.approx(0.60 / (0.60 + 0.05 + 0.05 + 0.30 + 0.11), abs=1e-4)
+    assert "unknown" not in weights
+
+    # Недостающие ключи берутся из дефолтов.
+    partial = copy.deepcopy(DEFAULT_CONFIG)
+    partial["CVD_PANEL_WEIGHTS"] = {"price": 0.5}
+    merged = normalize_config(partial)["CVD_PANEL_WEIGHTS"]
+    assert set(merged) == {"price", "oi", "spot_cvd", "fut_cvd", "funding"}
+    assert sum(merged.values()) == pytest.approx(1.0, abs=1e-5)
+
+    raw_default = copy.deepcopy(DEFAULT_CONFIG)
+    settings = AppSettings.from_raw(raw_default, Path("memory.json"))
+    assert settings.cvd_panel_weights == raw_default["CVD_PANEL_WEIGHTS"]
+    assert sum(settings.cvd_panel_weights.values()) == pytest.approx(1.0)
+
+
+def test_legacy_config_gets_panel_weights(tmp_path) -> None:
+    config_path = tmp_path / "config.json"
+    legacy = copy.deepcopy(DEFAULT_CONFIG)
+    legacy.pop("CVD_PANEL_WEIGHTS")
+    legacy["SYMBOL"] = "ETHUSDT"
+    config_path.write_text(
+        json.dumps(legacy, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+    loaded = _load_or_create_config(config_path)
+    assert loaded["CVD_PANEL_WEIGHTS"] == DEFAULT_CONFIG["CVD_PANEL_WEIGHTS"]
+    on_disk = json.loads(config_path.read_text(encoding="utf-8"))
+    assert on_disk["CVD_PANEL_WEIGHTS"] == DEFAULT_CONFIG["CVD_PANEL_WEIGHTS"]
 
 
 def test_cvd_history_bars_default_clamp_and_cache_flag() -> None:

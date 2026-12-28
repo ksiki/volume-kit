@@ -16,12 +16,13 @@ PANEL_TITLES: dict[str, str] = {
     "funding": "Funding Rate",
 }
 PANEL_WEIGHTS: dict[str, float] = {
-    "price": 0.30,
-    "oi": 0.16,
-    "spot_cvd": 0.18,
-    "fut_cvd": 0.18,
-    "funding": 0.10,
+    "price": 0.32,
+    "oi": 0.17,
+    "spot_cvd": 0.20,
+    "fut_cvd": 0.20,
+    "funding": 0.11,
 }
+MIN_PANEL_HEIGHT = 56.0
 
 EXCHANGE_SHORT: dict[str, str] = {
     "binance": "Bin",
@@ -72,6 +73,19 @@ def fmt_usd(value: float | None, *, signed: bool = True) -> str:
     else:
         body = f"${absolute:.0f}"
     return f"{sign}{body}"
+
+
+def fmt_price_readout(value: float | None) -> str:
+    """Формат цены для инлайн-заголовка: 120,456.78 / 1.234 / 0.01234."""
+    if not _finite(value):
+        return "—"
+    number = float(value)
+    absolute = abs(number)
+    if absolute >= 100.0:
+        return f"{number:,.2f}"
+    if absolute >= 1.0:
+        return f"{number:,.3f}"
+    return f"{number:,.5f}"
 
 
 def fmt_oi(value: float | None, *, signed: bool = False) -> str:

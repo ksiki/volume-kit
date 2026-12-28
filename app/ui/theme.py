@@ -910,6 +910,11 @@ QLabel#OiToolbarLabel {{
     font-size: 11px;
     font-weight: 700;
 }}
+QFrame#OiToolbar QComboBox {{
+    padding: 4px 24px 4px 8px;
+    min-height: 18px;
+    font-size: 12px;
+}}
 QLabel#OiStatusBadge {{
     background-color: {PALETTE["surface_alt"]};
     border: 1px solid {PALETTE["border"]};

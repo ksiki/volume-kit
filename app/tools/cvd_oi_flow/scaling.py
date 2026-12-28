@@ -14,11 +14,25 @@ import numpy as np
 
 @dataclass
 class PanelScale:
-    """Масштаб панели: авто (Stage 2) или ручное переопределение (хук Stage 3)."""
+    """Масштаб панели: авто или ручное переопределение диапазона."""
 
     auto: bool = True
     min_val: float | None = None
     max_val: float | None = None
+
+    def set_manual(self, bounds: tuple[float, float]) -> None:
+        low = float(bounds[0])
+        high = float(bounds[1])
+        if not (math.isfinite(low) and math.isfinite(high)) or high <= low:
+            return
+        self.auto = False
+        self.min_val = low
+        self.max_val = high
+
+    def reset_auto(self) -> None:
+        self.auto = True
+        self.min_val = None
+        self.max_val = None
 
     def resolve(
         self, bounds: tuple[float, float] | None
@@ -30,6 +44,53 @@ class PanelScale:
         if not (math.isfinite(low) and math.isfinite(high)) or high <= low:
             return bounds
         return low, high
+
+
+def resize_range(
+    low: float,
+    high: float,
+    pixel_delta: float,
+    panel_height: float,
+    anchor_ratio: float = 0.5,
+    *,
+    min_span_ratio: float = 1e-4,
+    max_span_ratio: float = 20.0,
+) -> tuple[float, float]:
+    """Новый диапазон панели при вертикальном драге Y-оси (TradingView-стиль).
+
+    ``pixel_delta`` > 0 (drag вниз) расширяет диапазон (сжимает свечи),
+    < 0 — сужает. Значение в точке ``anchor_ratio`` (0 = низ панели,
+    1 = верх) остаётся неподвижным.
+    """
+    lo = float(low)
+    hi = float(high)
+    if not (math.isfinite(lo) and math.isfinite(hi)) or hi <= lo:
+        return lo, hi
+    height = max(1.0, float(panel_height))
+    ratio = max(0.0, min(1.0, float(anchor_ratio)))
+    span0 = hi - lo
+    exponent = float(pixel_delta) / max(80.0, height * 0.5)
+    exponent = max(-30.0, min(30.0, exponent))  # защита math.exp от overflow
+    factor = math.exp(exponent)
+    new_span = span0 * factor
+    new_span = max(span0 * min_span_ratio, min(new_span, span0 * max_span_ratio))
+    anchor_val = lo + (1.0 - ratio) * span0
+    new_low = anchor_val - (1.0 - ratio) * new_span
+    new_high = anchor_val + ratio * new_span
+    return new_low, new_high
+
+
+def y_to_value(y: float, rect, low: float, high: float) -> float:
+    """Обратное к value_to_y: пиксельный Y -> значение (duck-typing QRectF)."""
+    lo = float(low)
+    hi = float(high)
+    if hi <= lo:
+        return lo
+    height = float(rect.height())
+    if height <= 0.0:
+        return lo
+    ratio = (float(rect.bottom()) - float(y)) / height
+    return lo + ratio * (hi - lo)
 
 
 def nice_step(span: float, target_ticks: int = 5) -> float:

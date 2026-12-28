@@ -79,10 +79,17 @@ class PaintStyles:
 
         self.fund_pos_pen = self.pen(FUNDING_POSITIVE, 1.6)
         self.fund_neg_pen = self.pen(FUNDING_NEGATIVE, 1.6)
-        self.fund_pos_transition_pen = self.pen(FUNDING_POSITIVE, 1.2)
-        self.fund_neg_transition_pen = self.pen(FUNDING_NEGATIVE, 1.2)
+        # Приглушённые тонкие вертикальные коннекторы на переходах ставки
+        self.fund_transition_pen = QPen(with_alpha(ZERO_COLOR, 110), 0.9)
         self.fund_pos_brush = QBrush(self.qcolor(FUNDING_POSITIVE))
         self.fund_neg_brush = QBrush(self.qcolor(FUNDING_NEGATIVE))
+
+        # Фоны компактных пилюль инлайн-заголовков / бейджей / ручного масштаба
+        self.header_pill_fill = self.fill(PALETTE["surface"], 215)
+        self.header_pill_pen = QPen(with_alpha(PALETTE["border"], 150), 1.0)
+        self.manual_pill_fill = self.fill(PALETTE["surface"], 190)
+        self.jump_fill = self.fill(PALETTE["accent"], 215)
+        self.last_tag_fill = QBrush(self.qcolor(PALETTE["accent"]))
 
         self.mono8 = QFont(FONT_FAMILY_MONO, 8)
         self.mono8_bold = QFont(FONT_FAMILY_MONO, 8, QFont.Weight.Bold)
@@ -91,8 +98,24 @@ class PaintStyles:
         self.ui8 = QFont(FONT_FAMILY_UI, 8)
         self.ui10 = QFont(FONT_FAMILY_UI, 10)
         self.ui11 = QFont(FONT_FAMILY_UI, 11)
+        self.metrics_mono8 = QFontMetrics(self.mono8)
         self.metrics_mono8_bold = QFontMetrics(self.mono8_bold)
         self.metrics_mono7 = QFontMetrics(self.mono7)
+        self.metrics_mono7_bold = QFontMetrics(self.mono7_bold)
+
+        # Прогрев кэша для цветов Stage 3.
+        self.qcolor(PALETTE["warn"])
+        self.qcolor(PALETTE["accent"])
+
+        # Прогрев кэша для рисунков Stage 4 (см. drawings.DEFAULT_DRAW_COLOR / MEASURE_COLOR).
+        self.qcolor("#F59E0B")
+        self.qcolor("#38BDF8")
+        self.fill("#F59E0B", 230)
+        self.fill("#38BDF8", 20)
+        self.fill("#38BDF8", 36)
+        self.pen("#F59E0B", 1.4)
+        self.pen("#F59E0B", 1.8)
+        self.pen("#38BDF8", 1.0)
 
         # Прогрев кэша для штатных линий/цветов.
         self.pen(OI_AGGREGATE_COLOR, 1.7)

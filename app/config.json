@@ -89,8 +89,15 @@
   "CVD_SHOW_OI": true,
   "CVD_SHOW_SPOT_CVD": true,
   "CVD_SHOW_FUT_CVD": true,
-  "CVD_SHOW_FUNDING": true,
+  "CVD_SHOW_FUNDING": false,
   "CVD_LIVE_ENABLED": true,
+  "CVD_PANEL_WEIGHTS": {
+    "price": 0.4553,
+    "oi": 0.1558,
+    "spot_cvd": 0.1621,
+    "fut_cvd": 0.1582,
+    "funding": 0.0686
+  },
   "LIQ_HEATMAP_QUERY": "",
   "OB_HEATMAP_QUERY": ""
 }

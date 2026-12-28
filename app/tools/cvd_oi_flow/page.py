@@ -24,6 +24,13 @@ from PySide6.QtWidgets import (
 from app.core.config import DEFAULT_CONFIG, ConfigService
 from app.services.cvd_oi_flow.models import DashboardBundle, DashboardParams
 from app.tools.cvd_oi_flow.chart_widget import CvdOiFlowChart
+from app.tools.cvd_oi_flow.drawings import (
+    TOOL_CURSOR,
+    TOOL_HLINE,
+    TOOL_MEASURE,
+    TOOL_TREND,
+    TOOL_VLINE,
+)
 from app.tools.cvd_oi_flow.labels import (
     PANEL_ORDER,
     PANEL_TITLES,
@@ -74,6 +81,7 @@ class CvdOiFlowPage(QWidget):
         self._tf = params.timeframe
         self._page_visible = False
         self._panel_actions: dict[str, QAction] = {}
+        self._panel_weights: dict[str, float] = self._default_panel_weights()
 
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -107,7 +115,10 @@ class CvdOiFlowPage(QWidget):
         root.setSpacing(0)
 
         self.chart = CvdOiFlowChart()
+        self.chart.panel_weights_changed.connect(self._on_panel_weights_changed)
         root.addWidget(self._build_toolbar())
+        self.chart.tool_mode_changed.connect(self._on_chart_tool_mode_changed)
+        self.chart.drawings_changed.connect(self._update_clear_button)
 
         panel = QFrame()
         panel.setObjectName("OiChartPanel")
@@ -115,6 +126,20 @@ class CvdOiFlowPage(QWidget):
         panel_lay.setContentsMargins(0, 0, 0, 0)
         panel_lay.addWidget(self.chart)
         root.addWidget(panel, 1)
+
+    def _make_display_combo(self, items: list[tuple[str, str]]) -> QComboBox:
+        """Компактный QComboBox, который не обрезает русские подписи."""
+        combo = QComboBox()
+        prepare_combo_box(combo)
+        for text, data in items:
+            combo.addItem(text, data)
+        combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToContents
+        )
+        combo.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        combo.setMinimumWidth(max(84, combo.sizeHint().width()))
+        combo.currentIndexChanged.connect(self._on_display_changed)
+        return combo
 
     def _build_toolbar(self) -> QFrame:
         bar = QFrame()
@@ -170,23 +195,17 @@ class CvdOiFlowPage(QWidget):
         price_label = QLabel("Цена")
         price_label.setObjectName("OiToolbarLabel")
         row1.addWidget(price_label)
-        self._price_combo = QComboBox()
-        prepare_combo_box(self._price_combo)
-        self._price_combo.addItem("Свечи", "candles")
-        self._price_combo.addItem("Линия", "line")
-        self._price_combo.setFixedWidth(92)
-        self._price_combo.currentIndexChanged.connect(self._on_display_changed)
+        self._price_combo = self._make_display_combo(
+            [("Свечи", "candles"), ("Линия", "line")]
+        )
         row1.addWidget(self._price_combo)
 
         oi_label = QLabel("OI")
         oi_label.setObjectName("OiToolbarLabel")
         row1.addWidget(oi_label)
-        self._oi_combo = QComboBox()
-        prepare_combo_box(self._oi_combo)
-        self._oi_combo.addItem("Линия", "line")
-        self._oi_combo.addItem("ΔOI", "delta")
-        self._oi_combo.setFixedWidth(92)
-        self._oi_combo.currentIndexChanged.connect(self._on_display_changed)
+        self._oi_combo = self._make_display_combo(
+            [("Линия", "line"), ("ΔOI", "delta")]
+        )
         row1.addWidget(self._oi_combo)
 
         self._oi_exchanges_cb = QCheckBox("Биржи OI")
@@ -271,11 +290,50 @@ class CvdOiFlowPage(QWidget):
         self._funding_lbl.setSizePolicy(
             QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
         )
-        hint = QLabel("CVD в USDT (quote) · Funding по реальным fundingTime")
-        hint.setObjectName("SettingsHint")
         row2.addWidget(self._funding_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
-        row2.addWidget(hint, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        sep3 = QFrame()
+        sep3.setObjectName("SidebarDivider")
+        sep3.setFixedWidth(1)
+        sep3.setFixedHeight(20)
+        row2.addWidget(sep3)
+
+        # Stage 4: компактные чипы инструментов рисования.
+        self._tool_buttons: dict[str, QPushButton] = {}
+        for mode, text, tip in (
+            (TOOL_CURSOR, "Курсор", "Выбор и перетаскивание рисунков (Esc)"),
+            (TOOL_HLINE, "Уровень", "Горизонтальный уровень на панели (H)"),
+            (TOOL_TREND, "Тренд", "Трендовая линия по двум точкам (T)"),
+            (TOOL_VLINE, "Вертикаль", "Вертикальная линия на все панели (V)"),
+            (
+                TOOL_MEASURE,
+                "Линейка",
+                "Замер потока рынка: цена/OI/CVD (M или Shift+перетаскивание)",
+            ),
+        ):
+            btn = self._make_chip(text, tip)
+            btn.setProperty("active", mode == TOOL_CURSOR)
+            repolish(btn)
+            btn.clicked.connect(
+                lambda _checked=False, value=mode: self._on_tool_clicked(value)
+            )
+            self._tool_buttons[mode] = btn
+            row2.addWidget(btn)
+
         row2.addStretch(1)
+
+        self._clear_drawings_btn = QPushButton("Очистить")
+        self._clear_drawings_btn.setObjectName("SecondaryBtn")
+        self._clear_drawings_btn.setFixedHeight(26)
+        self._clear_drawings_btn.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed
+        )
+        self._clear_drawings_btn.setToolTip(
+            "Удалить все рисунки и линейку по текущему символу"
+        )
+        self._clear_drawings_btn.setEnabled(False)
+        self._clear_drawings_btn.clicked.connect(self.chart.clear_drawings)
+        row2.addWidget(self._clear_drawings_btn)
         outer.addLayout(row2)
         return bar
 
@@ -305,6 +363,23 @@ class CvdOiFlowPage(QWidget):
             return str(getattr(settings, attr, DEFAULT_CONFIG[key]))
         return str(DEFAULT_CONFIG[key])
 
+    @staticmethod
+    def _default_panel_weights() -> dict[str, float]:
+        defaults = DEFAULT_CONFIG["CVD_PANEL_WEIGHTS"]
+        return {key: float(defaults[key]) for key in PANEL_ORDER}
+
+    def _cfg_panel_weights(self) -> dict[str, float]:
+        settings = self._config.current if self._config is not None else None
+        if settings is not None:
+            raw = getattr(settings, "cvd_panel_weights", None)
+            if isinstance(raw, dict) and raw:
+                defaults = DEFAULT_CONFIG["CVD_PANEL_WEIGHTS"]
+                return {
+                    key: float(raw.get(key, defaults[key]))
+                    for key in PANEL_ORDER
+                }
+        return self._default_panel_weights()
+
     def set_defaults(self, params: DashboardParams, refresh_sec: int) -> None:
         if self._save_timer.isActive():
             self._save_timer.stop()
@@ -324,6 +399,7 @@ class CvdOiFlowPage(QWidget):
                         "cvd_oi_show_exchanges", "CVD_OI_SHOW_EXCHANGES"
                     )
                 )
+            self._panel_weights = self._cfg_panel_weights()
             for key, action in self._panel_actions.items():
                 config_key = _PANEL_CONFIG_KEYS[key]
                 with QSignalBlocker(action):
@@ -388,6 +464,7 @@ class CvdOiFlowPage(QWidget):
             oi_show_exchanges=self._oi_exchanges_cb.isChecked(),
         )
         self.chart.set_panel_visibility(self._panel_visibility())
+        self.chart.set_panel_weights(self._panel_weights)
 
     def _update_live_availability(self) -> None:
         enabled = self._refresh_sec > 0
@@ -462,6 +539,44 @@ class CvdOiFlowPage(QWidget):
         self._save_toolbar_state()
         self.live_toggled.emit(bool(checked))
 
+    def _on_panel_weights_changed(self, weights: object) -> None:
+        if not isinstance(weights, dict):
+            return
+        self._panel_weights = {
+            key: float(weights.get(key, DEFAULT_CONFIG["CVD_PANEL_WEIGHTS"][key]))
+            for key in PANEL_ORDER
+        }
+        if self._updating:
+            return
+        self._save_timer.start()
+
+
+    # ==================== STAGE 4: ИНСТРУМЕНТЫ РИСОВАНИЯ ====================
+
+    def _on_tool_clicked(self, mode: str) -> None:
+        # Клик по уже активному инструменту возвращает «Курсор».
+        if mode != TOOL_CURSOR and mode == self.chart.tool_mode:
+            mode = TOOL_CURSOR
+        self.chart.set_tool_mode(mode)
+        self._sync_tool_buttons(self.chart.tool_mode)
+
+    def _on_chart_tool_mode_changed(self, mode: str) -> None:
+        self._sync_tool_buttons(mode)
+
+    def _sync_tool_buttons(self, mode: str) -> None:
+        for key, btn in self._tool_buttons.items():
+            active = key == mode
+            if bool(btn.property("active")) != active:
+                btn.setProperty("active", active)
+                repolish(btn)
+
+    def _update_clear_button(self) -> None:
+        btn = getattr(self, "_clear_drawings_btn", None)
+        if btn is None:
+            return
+        count = self.chart.drawing_count
+        btn.setEnabled(count > 0 or self.chart.has_measure)
+        btn.setText(f"Очистить · {count}" if count > 0 else "Очистить")
 
     def _toolbar_state_payload(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -474,6 +589,10 @@ class CvdOiFlowPage(QWidget):
         }
         for key, action in self._panel_actions.items():
             payload[_PANEL_CONFIG_KEYS[key]] = bool(action.isChecked())
+        payload["CVD_PANEL_WEIGHTS"] = {
+            key: round(float(self._panel_weights.get(key, 0.0)), 4)
+            for key in PANEL_ORDER
+        }
         return payload
 
     def _save_toolbar_state(self) -> None:
@@ -512,7 +631,12 @@ class CvdOiFlowPage(QWidget):
                     action.setChecked(
                         bool(DEFAULT_CONFIG[_PANEL_CONFIG_KEYS[key]])
                     )
+            self._panel_weights = self._default_panel_weights()
             self._apply_chart_display()
+            self.chart.reset_view(reset_scales=True)
+            # Возврат к курсору; пользовательские рисунки не стираем.
+            self.chart.set_tool_mode(TOOL_CURSOR)
+            self._sync_tool_buttons(TOOL_CURSOR)
             self._update_live_availability()
             with QSignalBlocker(self._live_cb):
                 self._live_cb.setChecked(
@@ -582,7 +706,10 @@ class CvdOiFlowPage(QWidget):
         bundle = self._bundle
         if bundle is None:
             self._funding_lbl.setText("Funding: —")
-            self._funding_lbl.setToolTip("Данные funding появятся после загрузки")
+            self._funding_lbl.setToolTip(
+                "Данные funding появятся после загрузки\n"
+                "CVD в USDT (quote) · Funding по реальным fundingTime"
+            )
             return
         parts: list[str] = []
         if bundle.live_funding_rate_pct is not None:
@@ -597,7 +724,10 @@ class CvdOiFlowPage(QWidget):
             else:
                 parts.append("выплата сейчас")
         self._funding_lbl.setText(" · ".join(parts))
-        tip_lines = ["Текущая ставка и время следующей выплаты Binance Futures"]
+        tip_lines = [
+            "Текущая ставка и время следующей выплаты Binance Futures",
+            "CVD в USDT (quote) · Funding по реальным fundingTime",
+        ]
         if next_ts:
             tip_lines.append(f"Следующая выплата: {format_utc_time(next_ts)}")
         self._funding_lbl.setToolTip("\n".join(tip_lines))

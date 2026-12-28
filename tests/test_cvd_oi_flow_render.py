@@ -40,7 +40,10 @@ from app.tools.cvd_oi_flow.scaling import (
     y_bounds_np,
 )
 from app.tools.cvd_oi_flow.tooltip import build_tooltip_html
-from app.tools.cvd_oi_flow.viewport import TimeViewport
+from app.tools.cvd_oi_flow.viewport import (
+    DEFAULT_RIGHT_OFFSET_BARS,
+    TimeViewport,
+)
 
 STEP = 3_600_000
 NOW = (1_700_000_000_000 // STEP) * STEP + STEP // 2
@@ -278,7 +281,7 @@ def test_x_coords_matches_formula() -> None:
 
 def test_viewport_edge_cases() -> None:
     vp = TimeViewport()
-    assert vp.right_offset_bars == 0.0
+    assert vp.right_offset_bars == DEFAULT_RIGHT_OFFSET_BARS
     vp.clamp(0)
     assert vp.visible_count == 20.0 and vp.anchor_from_end == 0.0
     vp.reset(0)
@@ -289,17 +292,24 @@ def test_viewport_edge_cases() -> None:
 
     vp.reset(1)
     assert vp.visible_count == 1.0
+    # При одном баре паддинг = 0 (бар по центру)
+    assert vp.anchor_from_end == 0.0
     assert vp.view_start_end(1) == (0.0, 0.0)
     assert vp.x_for_index(0, 10.0, 100.0, 1) == pytest.approx(60.0)
 
     vp.reset(50)
     assert vp.visible_count == 50.0
+    # Все 50 баров помещаются в окне — future-паддинг не сдвигает данные.
     assert vp.anchor_from_end == 0.0
     vp.reset(500)
     assert vp.visible_count == 110.0
+    assert vp.anchor_from_end == pytest.approx(-DEFAULT_RIGHT_OFFSET_BARS)
     start, end = vp.view_start_end(500)
-    assert start == pytest.approx(500 - 110.0)
-    assert end == pytest.approx(499.0)
+    assert vp.default_right_padding(500) == pytest.approx(
+        DEFAULT_RIGHT_OFFSET_BARS
+    )
+    assert start == pytest.approx(500 - 110.0 + DEFAULT_RIGHT_OFFSET_BARS)
+    assert end == pytest.approx(499.0 + DEFAULT_RIGHT_OFFSET_BARS)
     assert vp.slot_width(1100.0, 500) == pytest.approx(10.0)
     x = vp.x_for_index(450, 10.0, 1100.0, 500)
     assert vp.index_at_x(x, 10.0, 1100.0, 500) == 450
@@ -323,13 +333,14 @@ def test_viewport_edge_cases() -> None:
     for _ in range(30):
         vp.zoom(1.5, 0.5, 500)
     assert vp.visible_count == 500.0
-    assert vp.anchor_from_end == 0.0
+    # Правый паддинг (отрицательный anchor) в пределах future-лимита
+    assert 0.0 >= vp.anchor_from_end >= -vp.max_future()
     vp.reset(500)
     vp.pan(1e6, 1100.0, 500)
     assert vp.anchor_from_end == pytest.approx(500.0 - vp.visible_count)
     vp.pan(-1e6, 1100.0, 500)
-    assert vp.anchor_from_end == pytest.approx(0.0)
-    # right_offset_bars не влияет на математику Stage 2
+    assert vp.anchor_from_end == pytest.approx(-vp.max_future())
+    # right_offset_bars не влияет напрямую на математику view_start_end
     vp2 = TimeViewport(right_offset_bars=5.0)
     vp3 = TimeViewport()
     assert vp2.view_start_end(500) == vp3.view_start_end(500)
@@ -824,14 +835,20 @@ def test_render_cache_hits_and_invalidations(qapp, monkeypatch) -> None:
     pos = QPointF(rect.left() + rect.width() * 0.5, rect.center().y())
     chart._update_hover_from_pos(pos)
     assert chart.viewport.hover_index is not None
-    assert len(calls) == 1
+    # Popup tooltip выключен по умолчанию (только Alt): HTML не строится.
+    assert len(calls) == 0
     chart.grab()
     assert chart._base_build_count == 1
     assert chart._overlay_paint_count == 3
 
-    # Тот же индекс: HTML не пересобирается, base не инвалидируется.
+    # Alt зажат: HTML строится, база не инвалидируется.
+    chart._alt_down = True
+    chart._update_tooltip()
+    assert len(calls) == 1
+    # Тот же индекс и Y-сдвиг: HTML не пересобирается, base не инвалидируется.
     chart._update_hover_from_pos(QPointF(pos.x() + 0.5, pos.y() + 0.5))
     assert len(calls) == 1
+    chart._alt_down = False
     chart.grab()
     assert chart._base_build_count == 1
     assert chart._overlay_paint_count == 4
@@ -893,6 +910,10 @@ def test_legacy_bundle_chart_smoke(qapp) -> None:
     )
     assert chart.viewport.hover_index == 0
     assert chart._base_build_count == 1
+    # Popup tooltip доступен только при зажатом Alt.
+    assert chart._tooltip_label.text() == ""
+    chart._alt_down = True
+    chart._update_tooltip()
     assert "Spot: недоступен" in chart._tooltip_label.text()
 
 

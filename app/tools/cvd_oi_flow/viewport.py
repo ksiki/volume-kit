@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 DEFAULT_VIEW_BARS = 110
 MIN_VIEW_BARS = 20
+DEFAULT_RIGHT_OFFSET_BARS = 8.0
+MAX_FUTURE_FRACTION = 0.45
 
 
 @dataclass
@@ -15,9 +17,23 @@ class TimeViewport:
     visible_count: float = float(DEFAULT_VIEW_BARS)
     anchor_from_end: float = 0.0
     hover_index: int | None = None
-    # Хук Stage 3: запас пустого места справа (в барах). В Stage 2 всегда 0.0
-    # и не влияет на математику view_start_end/slot_width/index_at_x.
-    right_offset_bars: float = 0.0
+    # Дефолтный запас пустого места справа (в барах) для reset()/jump_to_latest().
+    # Текущий запас выражается отрицательным anchor_from_end и ограничен
+    # MAX_FUTURE_FRACTION от visible_count.
+    right_offset_bars: float = DEFAULT_RIGHT_OFFSET_BARS
+
+    def max_future(self) -> float:
+        return max(0.0, float(self.visible_count) * MAX_FUTURE_FRACTION)
+
+    def default_right_padding(self, bar_count: int) -> float:
+        """Дефолтный future-паддинг: 0, если все бары уже помещаются в окне."""
+        if bar_count <= 0:
+            return 0.0
+        hidden = float(bar_count) - float(self.visible_count)
+        if hidden <= 0.0:
+            return 0.0
+        pad = min(float(self.right_offset_bars), self.max_future(), hidden)
+        return max(0.0, pad)
 
     def clamp(self, bar_count: int) -> None:
         if bar_count <= 0:
@@ -29,7 +45,8 @@ class TimeViewport:
         min_visible = float(min(MIN_VIEW_BARS, bar_count))
         self.visible_count = max(min_visible, min(float(self.visible_count), max_visible))
         max_anchor = max(0.0, max_visible - float(self.visible_count))
-        self.anchor_from_end = max(0.0, min(self.anchor_from_end, max_anchor))
+        min_anchor = -self.max_future()
+        self.anchor_from_end = max(min_anchor, min(self.anchor_from_end, max_anchor))
         if self.hover_index is not None and not (0 <= self.hover_index < bar_count):
             self.hover_index = None
 
@@ -42,7 +59,33 @@ class TimeViewport:
         count = min(float(DEFAULT_VIEW_BARS), float(bar_count))
         self.visible_count = max(float(min(MIN_VIEW_BARS, bar_count)), count)
         self.anchor_from_end = 0.0
+        self.clamp(bar_count)
+        self.anchor_from_end = -self.default_right_padding(bar_count)
+        self.clamp(bar_count)
         self.hover_index = None
+
+    def jump_to_latest(self, bar_count: int) -> None:
+        if bar_count <= 0:
+            self.anchor_from_end = 0.0
+            return
+        self.clamp(bar_count)
+        self.anchor_from_end = -self.default_right_padding(bar_count)
+        self.clamp(bar_count)
+
+    def pan_bars(self, delta_bars: float, bar_count: int) -> None:
+        if bar_count <= 0:
+            return
+        self.anchor_from_end += float(delta_bars)
+        self.clamp(bar_count)
+
+    def set_visible_right_anchored(self, new_visible: float, bar_count: int) -> None:
+        """Меняет visible_count, сохраняя правый край (anchor_from_end)."""
+        if bar_count <= 0:
+            return
+        min_visible = float(min(MIN_VIEW_BARS, bar_count))
+        self.visible_count = max(
+            min_visible, min(float(new_visible), float(bar_count))
+        )
         self.clamp(bar_count)
 
     def view_start_end(self, bar_count: int) -> tuple[float, float]:
