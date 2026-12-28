@@ -18,9 +18,6 @@ CACHE_DIR = BASE_DIR / "data_cache"
 OUTPUT_DIR = BASE_DIR / "output"
 WEB_PROFILE_DIR = BASE_DIR / "web_profile"
 LOGS_DIR = BASE_DIR / "logs"
-# Локальное накопительное хранилище (SQLite): архив баров OI & Delta Regime
-DATA_STORE_DIR = BASE_DIR / "data_store"
-OI_STORE_PATH = DATA_STORE_DIR / "oi_regime.sqlite"
 
 
 def _assets_candidates() -> list[Path]:

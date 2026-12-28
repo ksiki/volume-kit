@@ -2,7 +2,6 @@ old_versions
 .env
 .venv
 app/data_cache
-app/data_store
 app/web_profile
 app/config.json
 app/proxies.json

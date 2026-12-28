@@ -900,7 +900,7 @@ QFrame#WebToolbar {{
     border-bottom: 1px solid {PALETTE["border"]};
 }}
 
-/* ==================== OI & DELTA REGIME ==================== */
+/* ==================== OI-ВИДЖЕТЫ CVD & OI FLOW ==================== */
 QFrame#OiToolbar {{
     background-color: {PALETTE["surface"]};
     border-bottom: 1px solid {PALETTE["border"]};
@@ -950,108 +950,15 @@ QLabel#OiAtrBadge {{
     font-weight: 600;
     color: {PALETTE["text_muted"]};
 }}
-QFrame#OiChartPanel, QFrame#OiFeedPanel {{
+QFrame#OiChartPanel {{
     background-color: {PALETTE["surface"]};
     border: 1px solid {PALETTE["border"]};
     border-radius: 10px;
-}}
-QFrame#OiFeedHeader {{
-    background-color: {PALETTE["surface_alt"]};
-    border-bottom: 1px solid {PALETTE["border"]};
-    border-top-left-radius: 10px;
-    border-top-right-radius: 10px;
-}}
-QLabel#OiPaneTitle {{
-    font-size: 13px;
-    font-weight: 700;
-    color: {PALETTE["text"]};
-}}
-QLabel#OiFeedCount {{
-    background-color: {PALETTE["accent_soft"]};
-    border: 1px solid {PALETTE["accent_border"]};
-    border-radius: 8px;
-    padding: 1px 8px;
-    font-family: "{FONT_FAMILY_MONO}", "Consolas", monospace;
-    font-size: 11px;
-    font-weight: 700;
-    color: {PALETTE["accent_hover"]};
-}}
-QFrame#OiFeedCard {{
-    background-color: {PALETTE["surface"]};
-    border: 1px solid {PALETTE["border"]};
-    border-radius: 9px;
-}}
-QFrame#OiFeedCard:hover {{
-    background-color: {PALETTE["surface_hover"]};
-    border-color: {PALETTE["border_strong"]};
-}}
-QLabel#OiFeedTime {{
-    font-family: "{FONT_FAMILY_MONO}", "Consolas", monospace;
-    font-size: 11px;
-    font-weight: 700;
-    color: {PALETTE["text_secondary"]};
-}}
-QLabel#OiFeedStrength {{
-    font-family: "{FONT_FAMILY_MONO}", "Consolas", monospace;
-    font-size: 10px;
-    color: {PALETTE["text_muted"]};
-}}
-QLabel#OiRegimeBadge {{
-    border-radius: 5px;
-    padding: 2px 7px;
-    font-size: 11px;
-    font-weight: 700;
-}}
-QLabel#OiPill {{
-    background-color: {PALETTE["surface_alt"]};
-    border: 1px solid {PALETTE["border"]};
-    border-radius: 6px;
-    padding: 1px 6px;
-    font-size: 10px;
-    font-weight: 600;
-    color: {PALETTE["text_secondary"]};
-}}
-QLabel#OiPill[variant="warn"] {{
-    background-color: #FFFBEB;
-    border-color: #FDE68A;
-    color: #B45309;
-}}
-QLabel#OiPill[variant="ok"] {{
-    background-color: #ECFDF5;
-    border-color: #A7F3D0;
-    color: #047857;
-}}
-QLabel#OiPill[variant="div"] {{
-    background-color: #F0F9FF;
-    border-color: #BAE6FD;
-    color: #0369A1;
-}}
-QLabel#OiPill[variant="live"] {{
-    background-color: #FEF2F2;
-    border-color: #FECACA;
-    color: #B91C1C;
-    font-weight: 800;
-}}
-QLabel#OiPill[variant="passive"] {{
-    background-color: #FFFBEB;
-    border-color: #FDE68A;
-    color: #92400E;
-}}
-QFrame#OiFeedCard[selected="true"] {{
-    background-color: {PALETTE["accent_soft"]};
-    border: 1.5px solid {PALETTE["accent_border"]};
-}}
-QFrame#OiFeedCard[selected="true"]:hover {{
-    background-color: #E8F0FE;
-    border-color: {PALETTE["accent"]};
 }}
 QFrame#OiChartTooltip {{
     background-color: #0F172A;
     border: 1px solid #334155;
     border-radius: 8px;
-}}
-QScrollArea#OiFeedScroll {{
-    background-color: {PALETTE["surface_alt"]};
 }}
 QSplitter::handle {{
     background-color: {PALETTE["border"]};

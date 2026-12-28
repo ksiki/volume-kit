@@ -29,7 +29,6 @@ from app.core.paths import logo_path
 from app.core.proxy import get_proxy_manager
 from app.core.tools import AppEvents, BaseTool, CommandBus, ToolContext, ToolRegistry
 from app.services.market_data import shutdown_market_data_service
-from app.services.store.oi_store import close_oi_store
 from app.ui.log_bridge import QtLogBridge, install_qt_logging
 from app.ui.logs_panel import LogsPanel
 from app.ui.proxy_dialog import ProxyDialog
@@ -202,7 +201,7 @@ class MainWindow(QMainWindow):
             lay.addWidget(section)
 
             for tool_cls in tool_classes:
-                # Экранируем амперсанд, иначе Qt трактует его как мнемонику (OI & Delta -> OI _Delta)
+                # Экранируем амперсанд, иначе Qt трактует его как мнемонику (A & B -> A _B)
                 nav_text = tool_cls.nav_label.replace("&", "&&")
                 self._add_nav_button(lay, tool_cls.tool_id, nav_text)
 
@@ -610,11 +609,9 @@ class MainWindow(QMainWindow):
             with suppress(Exception):
                 self._toast._timer.stop()
 
-        # 3) Закрываем общие HTTP-пулы и SQLite-архив.
+        # 3) Закрываем общие HTTP-пулы.
         with suppress(Exception):
             close_all_http_sessions()
         with suppress(Exception):
             shutdown_market_data_service()
-        with suppress(Exception):
-            close_oi_store()
         super().closeEvent(event)

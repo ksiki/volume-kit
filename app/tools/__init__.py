@@ -11,7 +11,6 @@ def register_builtin_tools() -> ToolRegistry:
     """
     from app.tools.calibrator import CalibratorTool  # noqa: F401
     from app.tools.cvd_oi_flow import CvdOiFlowTool  # noqa: F401
-    from app.tools.oi_regime import OIRegimeTool  # noqa: F401
     from app.tools.settings import SettingsTool  # noqa: F401
     from app.tools.web import LiquidationHeatmapTool, LiquidityHeatmapTool  # noqa: F401
 

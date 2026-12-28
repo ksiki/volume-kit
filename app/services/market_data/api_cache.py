@@ -38,8 +38,7 @@ class TTLCache:
     def _check_cancel(cancel_check: CancelCheck) -> None:
         if cancel_check is None:
             return
-        # Callback может либо вернуть True, либо сразу бросить своё исключение
-        # (например, RegimeFetchCancelled в OI Regime).
+        # Callback может либо вернуть True, либо сразу бросить своё исключение.
         if cancel_check():
             raise MarketDataCancelled("Загрузка рыночных данных отменена")
 

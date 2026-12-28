@@ -1,8 +1,7 @@
 """Общие константы и чистые утилиты для REST-слоя рыночных данных.
 
-Модуль не зависит от Qt и от конкретного инструмента: его используют и
-``OI & Delta Regime``, и новые инструменты, работающие с публичными API Binance,
-Bybit и OKX.
+Модуль не зависит от Qt и от конкретного инструмента: его используют
+инструменты, работающие с публичными API Binance, Bybit и OKX.
 """
 
 from __future__ import annotations
@@ -114,9 +113,9 @@ def timeframe_config(timeframe: str) -> dict[str, object]:
     if clean in TIMEFRAMES:
         return TIMEFRAMES[clean]
     log.warning(
-        "Неизвестный таймфрейм OI Regime %r — используется 1h",
+        "Неизвестный таймфрейм %r — используется 1h",
         timeframe,
-        extra={"tool": "OI Regime"},
+        extra={"tool": "MarketData"},
     )
     return TIMEFRAMES["1h"]
 

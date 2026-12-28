@@ -27,7 +27,6 @@ from app.services.market_data.api_service import (
 from app.services.market_data.api_utils import (
     BINANCE_OI_MAX_AGE_MS,
     EXCHANGE_LABELS,
-    SECONDARY_EXCHANGES,
     TIMEFRAMES,
     add_warning,
     now_ms,

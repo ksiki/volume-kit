@@ -27,7 +27,6 @@ from app.tools.cvd_oi_flow.labels import (
     FUNDING_POSITIVE,
     OI_AGGREGATE_COLOR,
     PANEL_ORDER,
-    PANEL_TITLES,
     PANEL_WEIGHTS,
     SPOT_CVD_COLOR,
     fmt_pct,
@@ -39,7 +38,6 @@ from app.tools.cvd_oi_flow.labels import (
     format_utc_time,
 )
 from app.tools.cvd_oi_flow.viewport import TimeViewport
-from app.tools.oi_regime.chart_widget import _fmt_num, _fmt_price
 from app.ui.theme import FONT_FAMILY_MONO, FONT_FAMILY_UI, PALETTE
 
 _LEFT = 10.0
@@ -53,6 +51,24 @@ _UTC_MARK_COLOR = "#CBD5E1"
 
 def _finite(value: float | None) -> bool:
     return value is not None and math.isfinite(float(value))
+
+
+def _fmt_num(value: float | None, digits: int = 2, signed: bool = True) -> str:
+    if value is None or not math.isfinite(value):
+        return "—"
+    pattern = f"{{:+.{digits}f}}" if signed else f"{{:,.{digits}f}}"
+    text = pattern.format(value)
+    if signed and abs(value) >= 1000:
+        sign = "+" if value >= 0 else "-"
+        text = sign + f"{abs(value):,.{digits}f}"
+    return text
+
+
+def _fmt_price(value: float, step: float) -> str:
+    decimals = 0
+    if step > 0:
+        decimals = max(0, min(8, int(-math.floor(math.log10(step))) if step < 1 else 0))
+    return f"{value:,.{decimals}f}"
 
 
 class CvdOiFlowChart(QWidget):
