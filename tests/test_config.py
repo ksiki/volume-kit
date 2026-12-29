@@ -113,16 +113,17 @@ def test_cvd_panel_weights_defaults_and_normalization() -> None:
     assert DEFAULT_CONFIG["CVD_PANEL_WEIGHTS"] == PANEL_WEIGHTS
     assert sum(PANEL_WEIGHTS.values()) == pytest.approx(1.0)
     assert PANEL_WEIGHTS == {
-        "price": 0.32,
-        "oi": 0.17,
-        "spot_cvd": 0.20,
-        "fut_cvd": 0.20,
-        "funding": 0.11,
+        "price": 0.288,
+        "oi": 0.153,
+        "spot_cvd": 0.180,
+        "fut_cvd": 0.180,
+        "funding": 0.099,
+        "basis": 0.100,
     }
 
     clean = normalize_config(copy.deepcopy(DEFAULT_CONFIG))
     assert sum(clean["CVD_PANEL_WEIGHTS"].values()) == pytest.approx(1.0)
-    assert clean["CVD_PANEL_WEIGHTS"]["price"] == pytest.approx(0.32)
+    assert clean["CVD_PANEL_WEIGHTS"]["price"] == pytest.approx(0.288)
 
     # Произвольные значения: clamp [0.05, 0.60] и нормализация суммы к 1.0.
     raw = copy.deepcopy(DEFAULT_CONFIG)
@@ -131,20 +132,36 @@ def test_cvd_panel_weights_defaults_and_normalization() -> None:
         "oi": 0.0,           # -> 0.05
         "spot_cvd": -3.0,    # -> 0.05
         "fut_cvd": 0.30,
-        "funding": "bad",    # -> дефолт 0.11
+        "funding": "bad",    # -> дефолт 0.099
+        # basis отсутствует -> дефолт 0.100
         "unknown": 0.5,      # отбрасывается
     }
     weights = normalize_config(raw)["CVD_PANEL_WEIGHTS"]
-    assert set(weights) == {"price", "oi", "spot_cvd", "fut_cvd", "funding"}
+    assert set(weights) == {
+        "price",
+        "oi",
+        "spot_cvd",
+        "fut_cvd",
+        "funding",
+        "basis",
+    }
     assert sum(weights.values()) == pytest.approx(1.0, abs=1e-5)
-    assert weights["price"] == pytest.approx(0.60 / (0.60 + 0.05 + 0.05 + 0.30 + 0.11), abs=1e-4)
+    expected_total = 0.60 + 0.05 + 0.05 + 0.30 + 0.099 + 0.100
+    assert weights["price"] == pytest.approx(0.60 / expected_total, abs=1e-4)
     assert "unknown" not in weights
 
     # Недостающие ключи берутся из дефолтов.
     partial = copy.deepcopy(DEFAULT_CONFIG)
     partial["CVD_PANEL_WEIGHTS"] = {"price": 0.5}
     merged = normalize_config(partial)["CVD_PANEL_WEIGHTS"]
-    assert set(merged) == {"price", "oi", "spot_cvd", "fut_cvd", "funding"}
+    assert set(merged) == {
+        "price",
+        "oi",
+        "spot_cvd",
+        "fut_cvd",
+        "funding",
+        "basis",
+    }
     assert sum(merged.values()) == pytest.approx(1.0, abs=1e-5)
 
     raw_default = copy.deepcopy(DEFAULT_CONFIG)
@@ -221,3 +238,55 @@ def test_legacy_config_gets_history_and_cache_keys(tmp_path) -> None:
     on_disk = json.loads(config_path.read_text(encoding="utf-8"))
     assert on_disk["CVD_HISTORY_BARS"] == 5000
     assert on_disk["CVD_CACHE_ENABLED"] is True
+
+
+def test_stage5a_oi_unit_bar_delta_and_modes_config() -> None:
+    raw = copy.deepcopy(DEFAULT_CONFIG)
+    assert raw["CVD_OI_UNIT"] == "coin"
+    assert raw["CVD_SHOW_BAR_DELTA"] is True
+    assert raw["CVD_CVD_MODE"] == "window"
+    assert raw["CVD_OI_MODE"] == "line"
+
+    clean = normalize_config(raw)
+    assert clean["CVD_OI_UNIT"] == "coin"
+    assert clean["CVD_SHOW_BAR_DELTA"] is True
+
+    # Все новые значения режимов/единиц принимаются нормализацией.
+    for mode in ("window", "visible", "utc", "week"):
+        assert (
+            normalize_config({"CVD_CVD_MODE": mode})["CVD_CVD_MODE"] == mode
+        )
+    for oi_mode in ("line", "delta", "line_delta"):
+        assert normalize_config({"CVD_OI_MODE": oi_mode})["CVD_OI_MODE"] == oi_mode
+    assert normalize_config({"CVD_OI_UNIT": "usd"})["CVD_OI_UNIT"] == "usd"
+    assert (
+        normalize_config({"CVD_SHOW_BAR_DELTA": False})["CVD_SHOW_BAR_DELTA"]
+        is False
+    )
+    with pytest.raises(ValueError):
+        normalize_config({"CVD_CVD_MODE": "year"})
+    with pytest.raises(ValueError):
+        normalize_config({"CVD_OI_MODE": "bars"})
+    with pytest.raises(ValueError):
+        normalize_config({"CVD_OI_UNIT": "eur"})
+
+    settings = AppSettings.from_raw(clean, Path("memory.json"))
+    assert settings.cvd_oi_unit == "coin"
+    assert settings.cvd_show_bar_delta is True
+    custom = AppSettings.from_raw(
+        {"CVD_OI_UNIT": "usd", "CVD_SHOW_BAR_DELTA": False}, Path("memory.json")
+    )
+    assert custom.cvd_oi_unit == "usd"
+    assert custom.cvd_show_bar_delta is False
+
+    # Легаси-конфиг без новых ключей получает дефолты при доливке.
+    legacy = copy.deepcopy(DEFAULT_CONFIG)
+    legacy.pop("CVD_OI_UNIT")
+    legacy.pop("CVD_SHOW_BAR_DELTA")
+    legacy["CVD_CVD_MODE"] = "visible"
+    legacy["CVD_OI_MODE"] = "line_delta"
+    merged = normalize_config(legacy)
+    assert merged["CVD_OI_UNIT"] == "coin"
+    assert merged["CVD_SHOW_BAR_DELTA"] is True
+    assert merged["CVD_CVD_MODE"] == "visible"
+    assert merged["CVD_OI_MODE"] == "line_delta"

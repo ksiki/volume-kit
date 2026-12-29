@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QKeyEvent,
     QMouseEvent,
@@ -17,13 +17,19 @@ from PySide6.QtGui import (
     QPixmap,
     QWheelEvent,
 )
-from PySide6.QtWidgets import QFrame, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QLabel, QMenu, QVBoxLayout, QWidget
 
 from app.services.cvd_oi_flow.models import DashboardBundle
+from app.tools.cvd_oi_flow.base_render import (
+    draw_furniture,
+    raster_enabled,
+    render_base_raster,
+)
 from app.tools.cvd_oi_flow.chart_data import ChartData
 from app.tools.cvd_oi_flow.drawing_renderer import build_scene, paint_drawings
 from app.tools.cvd_oi_flow.drawings import (
     DEFAULT_DRAW_COLOR,
+    MMB_DRAG_THRESHOLD_PX,
     TOOL_CURSOR,
     TOOL_HLINE,
     TOOL_MEASURE,
@@ -71,6 +77,7 @@ from app.tools.cvd_oi_flow.paint_cache import (
     build_styles,
     theme_token,
 )
+from app.tools.cvd_oi_flow.raster import ImageBuffer
 from app.tools.cvd_oi_flow.renderers import (
     RenderContext,
     compute_panel_rects,
@@ -83,6 +90,8 @@ from app.tools.cvd_oi_flow.viewport import DEFAULT_VIEW_BARS, TimeViewport
 
 _MAX_BASE_SIDE = 8192
 _MAX_BASE_PIXELS = 16_000_000
+_SETTLE_MS = 120
+_HOVER_THROTTLE_MS = 8
 
 _CURSOR_SHAPES: dict[str, Qt.CursorShape] = {
     "cross": Qt.CursorShape.CrossCursor,
@@ -140,6 +149,11 @@ class CvdOiFlowChart(QWidget):
         self._price_mode = "candles"
         self._oi_mode = "line"
         self._oi_show_exchanges = False
+        self._oi_unit = "coin"
+        self._show_bar_delta = True
+        self._show_regime = False
+        self._show_absorption = False
+        self._cvd_anchor_ts_ms: int | None = None
         self._hover_pos: QPointF | None = None
         self._hover_panel: str | None = None
         self._alt_down = False
@@ -168,6 +182,10 @@ class CvdOiFlowChart(QWidget):
         self._measure_dragging = False
         self._drawing_drag: DrawingDrag | None = None
         self._hover_hit: DrawingHit | None = None
+        # Stage 5A: СКМ-линейка (drag > порога либо click-to-click).
+        self._mmb_start: QPointF | None = None
+        self._mmb_panel: str | None = None
+        self._mmb_armed_click = False
 
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
@@ -193,8 +211,23 @@ class CvdOiFlowChart(QWidget):
         self._theme_token: tuple = theme_token()
         self._base_pixmap: QPixmap | None = None
         self._base_key: tuple | None = None
+        self._base_pixmap_spec: tuple[int, int, float] | None = None
+        self._base_pixmap_allocs = 0
         self._base_build_count = 0
         self._overlay_paint_count = 0
+        # Stage 6: переиспользуемый NumPy-растр (быстрый базовый слой).
+        self._image_buffer = ImageBuffer(
+            max_pixels=_MAX_BASE_PIXELS, max_side=_MAX_BASE_SIDE
+        )
+        self._interactive = False
+        self._settle_timer = QTimer(self)
+        self._settle_timer.setSingleShot(True)
+        self._settle_timer.setInterval(_SETTLE_MS)
+        self._settle_timer.timeout.connect(self._on_settle_timeout)
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setSingleShot(True)
+        self._hover_timer.setInterval(_HOVER_THROTTLE_MS)
+        self._hover_timer.timeout.connect(self._on_hover_timer)
         # Кэш геометрии панелей.
         self._panel_rects_cache: list[tuple[str, QRectF]] | None = None
         self._panel_rects_key: tuple | None = None
@@ -220,6 +253,7 @@ class CvdOiFlowChart(QWidget):
         self._bundle_rev += 1
         n = self._data.n
         key_changed = old_key != new_key
+        self._cancel_interactive()
         if reset_view or key_changed or self._viewport.visible_count <= 0:
             self._viewport.reset(n)
         else:
@@ -239,6 +273,9 @@ class CvdOiFlowChart(QWidget):
         self._tooltip.hide()
         # Stage 4: переключаем набор рисунков по символу; временные состояния сбрасываем.
         symbol_changed = old_key is None or old_key[0] != new_key[0]
+        if symbol_changed:
+            # Stage 5B: ручной якорь CVD живёт в пределах символа.
+            self._cvd_anchor_ts_ms = None
         self._drawings = self._drawing_store.for_symbol(bundle.symbol)
         self._pending = None
         self._pending_pos = None
@@ -247,12 +284,16 @@ class CvdOiFlowChart(QWidget):
         self._measure_dragging = False
         self._drawing_drag = None
         self._hover_hit = None
+        self._mmb_start = None
+        self._mmb_panel = None
+        self._mmb_armed_click = False
         if symbol_changed and self._drawings is not None:
             self._drawings.selected_id = None
         self.drawings_changed.emit()
         self.update()
 
     def set_panel_visibility(self, visible: dict[str, bool]) -> None:
+        self._cancel_interactive()
         self._visible_panels = {
             key: bool(visible.get(key, True)) for key in PANEL_ORDER
         }
@@ -281,18 +322,33 @@ class CvdOiFlowChart(QWidget):
         price_mode: str,
         oi_mode: str,
         oi_show_exchanges: bool,
+        oi_unit: str = "coin",
+        show_bar_delta: bool = True,
+        show_regime: bool = False,
+        show_absorption: bool = False,
     ) -> None:
+        self._cancel_interactive()
         new_price = str(price_mode).strip().lower()
         new_oi = str(oi_mode).strip().lower()
         new_exchanges = bool(oi_show_exchanges)
+        new_unit = str(oi_unit).strip().lower()
+        if new_unit not in ("coin", "usd"):
+            new_unit = "coin"
+        new_bar_delta = bool(show_bar_delta)
         oi_changed = (
-            new_oi != self._oi_mode or new_exchanges != self._oi_show_exchanges
+            new_oi != self._oi_mode
+            or new_exchanges != self._oi_show_exchanges
+            or new_unit != self._oi_unit
         )
         self._price_mode = new_price
         self._oi_mode = new_oi
         self._oi_show_exchanges = new_exchanges
+        self._oi_unit = new_unit
+        self._show_bar_delta = new_bar_delta
+        self._show_regime = bool(show_regime)
+        self._show_absorption = bool(show_absorption)
         if oi_changed:
-            # Единицы OI меняются (absolute / % / delta) — сбрасываем ручную шкалу.
+            # Единицы OI меняются (absolute / % / delta / USD) — сброс ручной шкалы.
             self._panel_scales["oi"] = PanelScale()
         # Рисунок мог стать невидимым по scope (режим панели) — снимаем выделение.
         ds = self._drawings
@@ -305,10 +361,12 @@ class CvdOiFlowChart(QWidget):
         self.update()
 
     def reset_view(self, *, reset_scales: bool = True) -> None:
+        self._cancel_interactive()
         n = self._data.n if self._data is not None else 0
         self._viewport.reset(n)
         if reset_scales:
             self._panel_scales = {key: PanelScale() for key in PANEL_ORDER}
+        self._cvd_anchor_ts_ms = None
         self._viewport.hover_index = None
         self._hover_pos = None
         self._hover_panel = None
@@ -317,6 +375,7 @@ class CvdOiFlowChart(QWidget):
         self.update()
 
     def jump_to_latest(self) -> None:
+        self._cancel_interactive()
         n = self._data.n if self._data is not None else 0
         self._viewport.jump_to_latest(n)
         self._jump_rect = None
@@ -338,12 +397,33 @@ class CvdOiFlowChart(QWidget):
     def viewport(self) -> TimeViewport:
         return self._viewport
 
+    @property
+    def cvd_anchor_ts_ms(self) -> int | None:
+        return self._cvd_anchor_ts_ms
+
+    def set_cvd_anchor_ts(self, ts_ms: int | None) -> None:
+        """Stage 5B: ручной якорь CVD на баре с ``open_time_ms == ts_ms``."""
+        value = None if ts_ms is None else int(ts_ms)
+        if value == self._cvd_anchor_ts_ms:
+            return
+        self._cancel_interactive()
+        self._cvd_anchor_ts_ms = value
+        self.update()
+
+    def clear_cvd_anchor(self) -> None:
+        """Снять ручной якорь CVD (вернуть авто-якорь режима)."""
+        if self._cvd_anchor_ts_ms is None:
+            return
+        self._cancel_interactive()
+        self._cvd_anchor_ts_ms = None
+        self.update()
+
     # ==================== ХУКИ STAGE 3/4 ====================
 
     def invalidate_render_cache(self) -> None:
-        """Сбросить кэш базового слоя (например, при смене темы)."""
+        """Сбросить кэш базового слоя (переиспользуемые буферы сохраняются)."""
         self._base_key = None
-        self._base_pixmap = None
+        self._cancel_interactive()
         self.update()
 
     def set_overlay_painters(self, painters: list | None) -> None:
@@ -379,6 +459,9 @@ class CvdOiFlowChart(QWidget):
             return
         self._cancel_pending()
         self._drawing_drag = None
+        self._mmb_start = None
+        self._mmb_panel = None
+        self._mmb_armed_click = False
         if clean in (TOOL_HLINE, TOOL_TREND, TOOL_VLINE):
             self._measure = None
             self._measure_live = False
@@ -401,6 +484,9 @@ class CvdOiFlowChart(QWidget):
         self._measure_dragging = False
         self._drawing_drag = None
         self._hover_hit = None
+        self._mmb_start = None
+        self._mmb_panel = None
+        self._mmb_armed_click = False
         self.drawings_changed.emit()
         self.update()
 
@@ -712,6 +798,11 @@ class CvdOiFlowChart(QWidget):
             widget_width=self.width(),
             widget_height=self.height(),
             header_provider=self._header_provider,
+            oi_unit=self._oi_unit,
+            show_bar_delta=self._show_bar_delta,
+            show_regime=self._show_regime,
+            show_absorption=self._show_absorption,
+            cvd_anchor_ts_ms=self._cvd_anchor_ts_ms,
         )
         # Один и тот же словарь: значения переживают кэш-хит базового слоя.
         ctx.resolved_ranges = self._resolved_ranges
@@ -741,14 +832,20 @@ class CvdOiFlowChart(QWidget):
             self._price_mode,
             self._oi_mode,
             self._oi_show_exchanges,
+            self._oi_unit,
+            self._show_bar_delta,
+            self._show_regime,
+            self._show_absorption,
+            self._cvd_anchor_ts_ms,
             ctx.widget_width,
             ctx.widget_height,
             dpr_key,
             scale_state,
-            theme_token(),
+            self._theme_token,
         )
 
-    def _render_base_pixmap(self, ctx: RenderContext) -> QPixmap | None:
+    def _settled_base_pixmap(self, ctx: RenderContext) -> QPixmap | None:
+        """Переиспользуемый ``QPixmap`` базового слоя (переаллокация только по размеру/DPR)."""
         w, h = ctx.widget_width, ctx.widget_height
         if w <= 0 or h <= 0:
             return None
@@ -761,16 +858,69 @@ class CvdOiFlowChart(QWidget):
             or px_w * px_h > _MAX_BASE_PIXELS
         ):
             return None
-        pixmap = QPixmap(px_w, px_h)
-        pixmap.setDevicePixelRatio(dpr)
+        spec = (px_w, px_h, round(dpr, 4))
+        pixmap = self._base_pixmap
+        if pixmap is None or self._base_pixmap_spec != spec:
+            pixmap = QPixmap(px_w, px_h)
+            pixmap.setDevicePixelRatio(dpr)
+            self._base_pixmap = pixmap
+            self._base_pixmap_spec = spec
+            self._base_pixmap_allocs += 1
+        return pixmap
+
+    def _render_base_pixmap(self, ctx: RenderContext) -> QPixmap | None:
+        pixmap = self._settled_base_pixmap(ctx)
+        if pixmap is None:
+            return None
+        w, h = float(ctx.widget_width), float(ctx.widget_height)
+        dpr = self._effective_dpr()
+        target = QRectF(0.0, 0.0, w, h)
+        jobs = None
+        if raster_enabled(ctx):
+            jobs = render_base_raster(ctx, self._image_buffer, dpr)
+        if jobs is not None:
+            painter = QPainter(pixmap)
+            try:
+                painter.setClipRect(target)
+                painter.drawImage(target, self._image_buffer.qimage())
+                draw_furniture(painter, ctx, jobs)
+            finally:
+                painter.end()
+            return pixmap
         pixmap.fill(self._styles.surface_color)
         painter = QPainter(pixmap)
         try:
-            painter.setClipRect(QRectF(0.0, 0.0, float(w), float(h)))
+            painter.setClipRect(target)
             paint_base(painter, ctx)
         finally:
             painter.end()
         return pixmap
+
+    def _paint_fast_direct(
+        self, painter: QPainter, ctx: RenderContext, hover_index: int | None
+    ) -> bool:
+        """Интерактивный кадр: растр + blit + обвязка + overlay без кэш-базы."""
+        if not raster_enabled(ctx):
+            return False
+        dpr = self._effective_dpr()
+        jobs = render_base_raster(ctx, self._image_buffer, dpr)
+        if jobs is None:
+            return False
+        target = QRectF(
+            0.0, 0.0, float(ctx.widget_width), float(ctx.widget_height)
+        )
+        painter.drawImage(target, self._image_buffer.qimage())
+        draw_furniture(painter, ctx, jobs)
+        paint_overlay(
+            painter,
+            ctx,
+            hover_index,
+            self._overlay_painters,
+            hover_pos=self._hover_pos,
+            hover_panel=self._hover_panel,
+        )
+        self._overlay_paint_count += 1
+        return True
 
     # ==================== ОТРИСОВКА ====================
 
@@ -813,6 +963,11 @@ class CvdOiFlowChart(QWidget):
         ctx.hover_panel = self._hover_panel
         ctx.hover_pos = self._hover_pos
         ctx.jump_rect = self._jump_rect
+        # Интерактивный кадр (pan/zoom/осевой драг): рисуем напрямую из NumPy-растра
+        # без промежуточной копии QImage -> _base_pixmap. После 120 мс покоя
+        # _settle_timer возвращает обычный режим с кэш-базой.
+        if self._interactive and self._paint_fast_direct(painter, ctx, hover_index):
+            return
         key = self._base_cache_key(ctx)
         if key != self._base_key:
             self._base_pixmap = self._render_base_pixmap(ctx)
@@ -834,13 +989,43 @@ class CvdOiFlowChart(QWidget):
         )
         self._overlay_paint_count += 1
 
+    # ==================== РИТМ КАДРОВ (STAGE 6) ====================
+
+    def _set_interactive(self) -> None:
+        """Включить интерактивный режим и перезапустить таймер покоя."""
+        self._interactive = True
+        self._settle_timer.start()
+
+    def _cancel_interactive(self) -> None:
+        self._interactive = False
+        if self._settle_timer.isActive():
+            self._settle_timer.stop()
+
+    def _on_settle_timeout(self) -> None:
+        if not self._interactive:
+            return
+        self._interactive = False
+        self.update()
+
+    def _schedule_hover_update(self) -> None:
+        """Троттлинг только планирования repaint'а (математика hover синхронна)."""
+        if self._interactive or not self.isVisible():
+            self.update()
+            return
+        if self._hover_timer.isActive():
+            return
+        self._hover_timer.start()
+
+    def _on_hover_timer(self) -> None:
+        self.update()
+
     # ==================== СОБЫТИЯ ТЕМЫ / DPR ====================
 
     def event(self, event: QEvent) -> bool:
         dpr_change = getattr(QEvent.Type, "DevicePixelRatioChange", None)
         if dpr_change is not None and event.type() == dpr_change:
             self._base_key = None
-            self._base_pixmap = None
+            self._base_pixmap_spec = None
             self.update()
         return super().event(event)
 
@@ -853,7 +1038,6 @@ class CvdOiFlowChart(QWidget):
         ):
             self._refresh_theme()
             self._base_key = None
-            self._base_pixmap = None
             self.update()
         super().changeEvent(event)
 
@@ -867,6 +1051,7 @@ class CvdOiFlowChart(QWidget):
             self._tool_mode != TOOL_CURSOR
             or self._drawing_drag is not None
             or self._measure_dragging
+            or self._mmb_start is not None
         ):
             self._tooltip.hide()
             self._tooltip_index = None
@@ -1046,6 +1231,65 @@ class CvdOiFlowChart(QWidget):
         self.drawings_changed.emit()
         self.update()
 
+    # ==================== STAGE 5A: СКМ-ЛИНЕЙКА ====================
+
+    def _freeze_measure(self) -> None:
+        """Зафиксировать линейку и сбросить СКМ-состояние."""
+        self._measure_live = False
+        self._measure_dragging = False
+        self._mmb_start = None
+        self._mmb_panel = None
+        self._mmb_armed_click = False
+        self.drawings_changed.emit()
+        self._apply_tool_cursor()
+        self.update()
+
+    def _handle_mmb_press(self, pos: QPointF) -> None:
+        data = self._data
+        if data is None or data.n <= 0:
+            return
+        hit = self._hit(pos)
+        if hit.kind != KIND_PLOT or hit.panel_key is None:
+            return
+        if self._mmb_armed_click and self._measure is not None:
+            # Второе нажатие СКМ при click-to-click линейке — фиксация.
+            self._update_measure_end(pos, Qt.KeyboardModifier.NoModifier)
+            self._freeze_measure()
+            return
+        self._measure = None
+        self._measure_live = False
+        self._measure_dragging = False
+        self._mmb_armed_click = False
+        self._mmb_start = QPointF(pos)
+        self._mmb_panel = hit.panel_key
+        self._hover_hit = None
+        self._panning = False
+        self._drag = "none"
+        self.drawings_changed.emit()
+        self.update()
+
+    def _handle_mmb_release(self, pos: QPointF, modifiers) -> None:
+        if self._measure_dragging:
+            self._update_measure_end(pos, modifiers)
+            self._freeze_measure()
+            return
+        if self._mmb_start is None or self._mmb_panel is None:
+            return
+        start = QPointF(self._mmb_start)
+        panel = self._mmb_panel
+        self._mmb_start = None
+        self._mmb_panel = None
+        if not self._start_measure(start, panel, modifiers):
+            return
+        # Короткий клик СКМ -> click-to-click: фиксирует следующий ЛКМ/СКМ.
+        self._measure_dragging = False
+        self._measure_live = True
+        self._mmb_armed_click = True
+        self._update_measure_end(pos, modifiers)
+        self._hover_pos = QPointF(pos)
+        self.drawings_changed.emit()
+        self.update()
+
     def _begin_drawing_drag(
         self, dhit: DrawingHit, pos: QPointF, panel_key: str
     ) -> bool:
@@ -1195,14 +1439,14 @@ class CvdOiFlowChart(QWidget):
             # Индекс не изменился, но Y-crosshair движется — overlay-only update,
             # без пересборки HTML/adjustSize/базового QPixmap.
             if request_update and moved:
-                self.update()
+                self._schedule_hover_update()
             return
         if new_index is not None and self._alt_down:
             self._update_tooltip()
         else:
             self._hide_tooltip()
         if request_update:
-            self.update()
+            self._schedule_hover_update()
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         data = self._data
@@ -1219,6 +1463,7 @@ class CvdOiFlowChart(QWidget):
         fraction = (event.position().x() - left) / max(1.0, width)
         self._viewport.zoom(factor, fraction, data.n)
         self._update_hover_from_pos(event.position(), request_update=False)
+        self._set_interactive()
         self.update()
         event.accept()
 
@@ -1232,7 +1477,8 @@ class CvdOiFlowChart(QWidget):
         self._drag_start_pos = QPointF(pos)
         self._drag_start_range = bounds
         self.setCursor(Qt.CursorShape.SizeVerCursor)
-        self._hide_tooltip()
+        self._clear_hover(request_update=False)
+        self._set_interactive()
 
     def _begin_x_drag(self, pos: QPointF) -> None:
         self._drag = KIND_X_AXIS
@@ -1240,7 +1486,8 @@ class CvdOiFlowChart(QWidget):
         self._drag_start_visible = float(self._viewport.visible_count)
         self._drag_panel = None
         self.setCursor(Qt.CursorShape.SizeHorCursor)
-        self._hide_tooltip()
+        self._clear_hover(request_update=False)
+        self._set_interactive()
 
     def _begin_splitter_drag(self, index: int, pos: QPointF) -> None:
         panels = self._panel_rects()
@@ -1259,9 +1506,72 @@ class CvdOiFlowChart(QWidget):
         )
         self._drag_start_heights = (float(rect_a.height()), float(rect_b.height()))
         self.setCursor(Qt.CursorShape.SizeVerCursor)
-        self._hide_tooltip()
+        self._clear_hover(request_update=False)
+        self._set_interactive()
+
+    def contextMenuEvent(self, event) -> None:
+        """Stage 5B: контекстное меню якорения CVD на панелях Spot/Futures CVD."""
+        data = self._data
+        panels = self._panel_rects()
+        if data is None or data.n <= 0 or not panels:
+            event.ignore()
+            return
+        pos = QPointF(event.pos())
+        panel_key = None
+        for key, rect in panels:
+            if rect.contains(pos):
+                panel_key = key
+                break
+        if panel_key not in ("spot_cvd", "fut_cvd"):
+            event.ignore()
+            return
+        params = getattr(self._bundle, "params", None)
+        mode = str(getattr(params, "cvd_mode", "window") or "window").lower()
+        menu = QMenu(self)
+        if mode in ("window", "visible"):
+            _start, slot, left = self._time_map(panels)
+            if slot > 0.0:
+                width = float(panels[0][1].width())
+                idx = self._viewport.index_at_x(
+                    float(pos.x()), left, width, data.n
+                )
+                if idx is not None and 0 <= idx < data.n:
+                    action = menu.addAction(
+                        "Закрепить CVD = 0 на этом баре"
+                    )
+                    ts = int(data.times_ms[idx])
+                    action.triggered.connect(
+                        lambda _checked=False, value=ts: self.set_cvd_anchor_ts(
+                            value
+                        )
+                    )
+            if self._cvd_anchor_ts_ms is not None:
+                reset = menu.addAction("Сбросить якорь CVD")
+                reset.triggered.connect(
+                    lambda _checked=False: self.clear_cvd_anchor()
+                )
+        else:
+            info = menu.addAction(
+                "Якорь CVD доступен в режиме Окно / Видимое"
+            )
+            info.setEnabled(False)
+            if self._cvd_anchor_ts_ms is not None:
+                reset = menu.addAction("Сбросить якорь CVD")
+                reset.triggered.connect(
+                    lambda _checked=False: self.clear_cvd_anchor()
+                )
+        if menu.isEmpty():
+            event.ignore()
+            return
+        menu.exec(event.globalPos())
+        event.accept()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        pos = event.position()
+        if event.button() == Qt.MouseButton.MiddleButton:
+            self._handle_mmb_press(pos)
+            event.accept()
+            return
         data = self._data
         if (
             event.button() != Qt.MouseButton.LeftButton
@@ -1270,7 +1580,6 @@ class CvdOiFlowChart(QWidget):
         ):
             super().mousePressEvent(event)
             return
-        pos = event.position()
         hit = self._hit(pos)
         if hit.kind == KIND_JUMP:
             self.jump_to_latest()
@@ -1292,6 +1601,13 @@ class CvdOiFlowChart(QWidget):
             self._alt_down = False
             self._hide_tooltip()
             hit_panel = hit.panel_key
+            # Armed click-to-click линейка (после короткого СКМ): ЛКМ фиксирует
+            # её ДО диспетча инструментов и pan.
+            if self._mmb_armed_click and self._measure is not None:
+                self._update_measure_end(pos, event.modifiers())
+                self._freeze_measure()
+                event.accept()
+                return
             if self._tool_mode == TOOL_HLINE and hit_panel is not None:
                 self._place_hline(pos, hit_panel, event.modifiers())
                 event.accept()
@@ -1337,6 +1653,8 @@ class CvdOiFlowChart(QWidget):
             self._pan_start_x = pos.x()
             self._pan_anchor = self._viewport.anchor_from_end
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self._clear_hover(request_update=False)
+            self._set_interactive()
             event.accept()
             return
         super().mousePressEvent(event)
@@ -1370,6 +1688,7 @@ class CvdOiFlowChart(QWidget):
                         if updated != self._panel_weights:
                             self._panel_weights = updated
                             self._panel_rects_key = None
+                            self._set_interactive()
                             self.update()
             return True
         if self._drag == KIND_Y_AXIS:
@@ -1397,6 +1716,7 @@ class CvdOiFlowChart(QWidget):
                         scale = PanelScale()
                         scale.set_manual((new_low, new_high))
                         self._panel_scales[key] = scale
+                        self._set_interactive()
                         self.update()
             return True
         if self._drag == KIND_X_AXIS:
@@ -1419,6 +1739,7 @@ class CvdOiFlowChart(QWidget):
                 self._viewport.set_visible_right_anchored(
                     self._drag_start_visible * factor, data.n
                 )
+                self._set_interactive()
                 self.update()
             return True
         return False
@@ -1443,6 +1764,26 @@ class CvdOiFlowChart(QWidget):
             else:
                 self._hide_tooltip()
         data = self._data
+        if self._mmb_start is not None and not self._measure_dragging:
+            dx = pos.x() - self._mmb_start.x()
+            dy = pos.y() - self._mmb_start.y()
+            if (
+                self._mmb_panel is not None
+                and math.hypot(dx, dy) > MMB_DRAG_THRESHOLD_PX
+            ):
+                start = QPointF(self._mmb_start)
+                if self._start_measure(start, self._mmb_panel, event.modifiers()):
+                    self._measure_dragging = True
+                    self._measure_live = True
+                    self._update_measure_end(pos, event.modifiers())
+                    self._hover_pos = pos
+                    self.setCursor(Qt.CursorShape.CrossCursor)
+                    self.update()
+                event.accept()
+                return
+            # Порог ещё не превышен — глотаем движение до release.
+            event.accept()
+            return
         if self._measure_dragging:
             self._update_measure_end(pos, event.modifiers())
             self._hover_pos = pos
@@ -1474,9 +1815,9 @@ class CvdOiFlowChart(QWidget):
             event.accept()
             return
         if (
-            self._tool_mode == TOOL_MEASURE
-            and self._measure is not None
+            self._measure is not None
             and self._measure_live
+            and (self._tool_mode == TOOL_MEASURE or self._mmb_armed_click)
         ):
             self._update_measure_end(pos, event.modifiers())
             self._hover_pos = pos
@@ -1506,6 +1847,10 @@ class CvdOiFlowChart(QWidget):
         event.accept()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.MiddleButton:
+            self._handle_mmb_release(event.position(), event.modifiers())
+            event.accept()
+            return
         if event.button() != Qt.MouseButton.LeftButton:
             super().mouseReleaseEvent(event)
             return
@@ -1541,6 +1886,8 @@ class CvdOiFlowChart(QWidget):
             self._drag_start_range = None
             finished = True
         if finished:
+            if self._interactive:
+                self._settle_timer.start()
             self.setCursor(Qt.CursorShape.ArrowCursor)
             self._update_hover_from_pos(event.position(), request_update=False)
             self._apply_cursor(cursor_name_for(self._hit(event.position()).kind))
@@ -1601,7 +1948,17 @@ class CvdOiFlowChart(QWidget):
             self._measure = None
             self._measure_live = False
             self._measure_dragging = False
+            self._mmb_start = None
+            self._mmb_panel = None
+            self._mmb_armed_click = False
             self.drawings_changed.emit()
+            self.update()
+            return
+        if self._mmb_start is not None or self._mmb_armed_click:
+            self._mmb_start = None
+            self._mmb_panel = None
+            self._mmb_armed_click = False
+            self._apply_tool_cursor()
             self.update()
             return
         ds = self._drawings
@@ -1704,6 +2061,7 @@ class CvdOiFlowChart(QWidget):
         super().focusOutEvent(event)
 
     def leaveEvent(self, event) -> None:
+        self._cancel_interactive()
         self._viewport.hover_index = None
         self._hover_pos = None
         self._hover_panel = None
@@ -1715,6 +2073,11 @@ class CvdOiFlowChart(QWidget):
         self._drag_splitter = None
         self._drag_keys = None
         self._jump_rect = None
+        self._mmb_start = None
+        self._mmb_panel = None
+        if self._measure_dragging:
+            self._measure_dragging = False
+            self._measure_live = False
         self.setCursor(Qt.CursorShape.ArrowCursor)
         self._hide_tooltip()
         self.update()

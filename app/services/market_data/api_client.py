@@ -17,6 +17,7 @@ from app.services.market_data.api_models import (
     LiveOIValue,
     MarketDataCancelled,
     MarketDataError,
+    OIHistoryFetchResult,
     PremiumIndex,
 )
 from app.services.market_data.api_utils import (
@@ -553,7 +554,7 @@ class MarketDataClient:
                 usd = None
         return coin, usd
 
-    def get_bybit_oi_history(
+    def get_bybit_oi_history_result(
         self,
         symbol: str,
         bybit_interval: str,
@@ -563,7 +564,8 @@ class MarketDataClient:
         end_ms: int | None = None,
         max_pages: int | None = None,
         cancel_check: CancelCheck = None,
-    ) -> pd.Series:
+    ) -> OIHistoryFetchResult:
+        """История OI Bybit с признаком реального исчерпания истории."""
         collected: dict[int, float] = {}
         cursor: str | None = None
         pages_cap = (
@@ -571,6 +573,7 @@ class MarketDataClient:
             if max_pages is not None
             else oi_pages_needed(need_points, BYBIT_OI_LIMIT)
         )
+        exhausted = False
         for _ in range(pages_cap):
             self._check_cancel(cancel_check)
             params: dict[str, object] = {
@@ -591,6 +594,7 @@ class MarketDataClient:
             result = payload.get("result") or {}
             items = result.get("list") or []
             if not items:
+                exhausted = True
                 break
             oldest = None
             for item in items:
@@ -603,13 +607,40 @@ class MarketDataClient:
                 oldest = ts if oldest is None else min(oldest, ts)
             cursor = result.get("nextPageCursor") or None
             if oldest is None or not cursor:
+                exhausted = True
                 break
             if oldest <= desired_start:
+                exhausted = True
                 break
 
         if not collected:
-            return pd.Series(dtype=float)
-        return pd.Series(collected, dtype=float).sort_index().tail(need_points + 5)
+            return OIHistoryFetchResult(series=pd.Series(dtype=float), exhausted=True)
+        series = (
+            pd.Series(collected, dtype=float).sort_index().tail(need_points + 5)
+        )
+        return OIHistoryFetchResult(series=series, exhausted=exhausted)
+
+    def get_bybit_oi_history(
+        self,
+        symbol: str,
+        bybit_interval: str,
+        need_points: int,
+        desired_start: int,
+        *,
+        end_ms: int | None = None,
+        max_pages: int | None = None,
+        cancel_check: CancelCheck = None,
+    ) -> pd.Series:
+        """Совместимая обёртка: только серия (см. ``*_result`` для exhausted)."""
+        return self.get_bybit_oi_history_result(
+            symbol,
+            bybit_interval,
+            need_points,
+            desired_start,
+            end_ms=end_ms,
+            max_pages=max_pages,
+            cancel_check=cancel_check,
+        ).series
 
     def get_bybit_oi_latest(
         self,
@@ -641,7 +672,7 @@ class MarketDataClient:
 
     # -------------------- OKX OI --------------------
 
-    def get_okx_oi_history(
+    def get_okx_oi_history_result(
         self,
         inst_id: str,
         period: str,
@@ -652,8 +683,13 @@ class MarketDataClient:
         max_pages: int | None = None,
         cancel_check: CancelCheck = None,
         return_usd: bool = False,
-    ) -> pd.Series | tuple[pd.Series, pd.Series | None]:
-        """История OI OKX (oiCcy — базовая монета, oiUsd — USD-ноционал)."""
+    ) -> OIHistoryFetchResult:
+        """История OI OKX (oiCcy — базовая монета, oiUsd — USD-ноционал).
+
+        ``exhausted`` становится True только когда API реально перестал
+        отдавать более старые страницы (пустой/короткий ответ, достигнут
+        ``desired_start`` или retention-лимит), но не при упоре в ``max_pages``.
+        """
         collected: dict[int, float] = {}
         usd_collected: dict[int, float] = {}
         end_cursor: int | None = int(end_ms) if end_ms is not None else None
@@ -662,6 +698,7 @@ class MarketDataClient:
             if max_pages is not None
             else oi_pages_needed(need_points, OKX_OI_LIMIT)
         )
+        exhausted = False
         for _ in range(pages_cap):
             self._check_cancel(cancel_check)
             params: dict[str, object] = {
@@ -676,6 +713,7 @@ class MarketDataClient:
                 raise MarketDataError(f"Ошибка OKX open-interest-history: {payload}")
             rows = payload.get("data") or []
             if not rows:
+                exhausted = True
                 break
 
             oldest: int | None = None
@@ -694,21 +732,21 @@ class MarketDataClient:
                 oldest = ts if oldest is None else min(oldest, ts)
 
             if oldest is None or fresh == 0:
+                exhausted = True
                 break
             if len(rows) < OKX_OI_LIMIT:
+                exhausted = True
                 break
             if oldest <= desired_start:
+                exhausted = True
                 break
             end_cursor = oldest - 1
 
         if not collected:
-            coin = pd.Series(dtype=float)
-            return (coin, None) if return_usd else coin
+            return OIHistoryFetchResult(series=pd.Series(dtype=float), exhausted=True)
         coin = pd.Series(collected, dtype=float).sort_index().tail(need_points + 5)
-        if not return_usd:
-            return coin
         usd: pd.Series | None = None
-        if usd_collected:
+        if return_usd and usd_collected:
             usd = (
                 pd.Series(usd_collected, dtype=float)
                 .sort_index()
@@ -716,7 +754,34 @@ class MarketDataClient:
             )
             if usd.notna().sum() == 0:
                 usd = None
-        return coin, usd
+        return OIHistoryFetchResult(series=coin, exhausted=exhausted, usd_series=usd)
+
+    def get_okx_oi_history(
+        self,
+        inst_id: str,
+        period: str,
+        need_points: int,
+        desired_start: int,
+        *,
+        end_ms: int | None = None,
+        max_pages: int | None = None,
+        cancel_check: CancelCheck = None,
+        return_usd: bool = False,
+    ) -> pd.Series | tuple[pd.Series, pd.Series | None]:
+        """Совместимая обёртка: серия (и опционально USD-серия)."""
+        result = self.get_okx_oi_history_result(
+            inst_id,
+            period,
+            need_points,
+            desired_start,
+            end_ms=end_ms,
+            max_pages=max_pages,
+            cancel_check=cancel_check,
+            return_usd=return_usd,
+        )
+        if return_usd:
+            return result.series, result.usd_series
+        return result.series
 
     def get_okx_oi_latest(
         self,

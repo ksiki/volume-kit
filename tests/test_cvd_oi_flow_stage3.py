@@ -730,7 +730,7 @@ def test_splitter_weights_persist_and_reset(qapp, tmp_path) -> None:
     # «Сброс» тулбара возвращает дефолтные веса и авто-шкалы.
     chart._panel_scales["price"].set_manual((1.0, 2.0))
     page._reset_toolbar_defaults()
-    assert chart.panel_weights["price"] == pytest.approx(0.32)
+    assert chart.panel_weights["price"] == pytest.approx(0.288)
     assert chart._panel_scales["price"].auto is True
     page.deleteLater()
 

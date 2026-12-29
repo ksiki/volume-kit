@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
@@ -17,6 +18,7 @@ from app.services.cvd_oi_flow.models import (
 )
 from app.services.market_data.api_utils import (
     EXCHANGE_LABELS,
+    EXCHANGE_ORDER,
     base_asset,
     normalize_snapshots,
 )
@@ -45,18 +47,28 @@ def _cumulative_cvd(
 ) -> tuple[pd.Series, pd.Series]:
     """Считает CVD заново по всему переданному ряду.
 
-    ``window`` — cumsum от первого загруженного бара; ``utc`` — сброс в 00:00 UTC
-    с флагом разрыва на первом баре каждого UTC-дня.
+    * ``window`` — cumsum от первого загруженного бара;
+    * ``visible`` — то же, что window (ре-якорь делается при отрисовке, без
+      пересчёта движка и без сети);
+    * ``utc`` — сброс в 00:00 UTC с флагом разрыва на первом баре суток;
+    * ``week`` — сброс в понедельник 00:00 UTC с флагом разрыва на первом
+      баре недели.
     """
     values = pd.to_numeric(delta, errors="coerce").astype(float)
     if values.empty:
         return values.copy(), pd.Series(dtype=bool)
-    if str(mode).lower() == "utc":
+    mode_clean = str(mode).lower()
+    if mode_clean in ("utc", "week"):
         ts = values.index.to_numpy(dtype=np.int64)
         days = (ts // _DAY_MS).astype(np.int64)
-        cum = values.groupby(days).cumsum()
-        day_series = pd.Series(days, index=values.index)
-        break_before = ~day_series.duplicated()
+        if mode_clean == "week":
+            # 1970-01-01 — четверг: +3 сдвигает начало недели на понедельник.
+            groups = (days + 3) // 7
+        else:
+            groups = days
+        cum = values.groupby(groups).cumsum()
+        group_series = pd.Series(groups, index=values.index)
+        break_before = ~group_series.duplicated()
         return cum.astype(float), break_before.astype(bool)
     cum = values.cumsum()
     return cum.astype(float), pd.Series(False, index=values.index, dtype=bool)
@@ -145,20 +157,149 @@ def _aligned_price_arrays(
     )
 
 
+def _ordered_map(arrays: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """Детерминированный порядок бирж: Binance → Bybit → OKX → прочие."""
+    ordered = {ex: arrays[ex] for ex in EXCHANGE_ORDER if ex in arrays}
+    for ex, arr in arrays.items():
+        if ex not in ordered:
+            ordered[ex] = arr
+    return ordered
+
+
+def _coverage_count(arrays: list[np.ndarray], n: int) -> np.ndarray:
+    """Число конечных бирж на каждый бар (uint8)."""
+    count = np.zeros(n, dtype=np.uint8)
+    for arr in arrays:
+        count += np.isfinite(arr).astype(np.uint8)
+    return count
+
+
+def _pairwise_delta(arrays: list[np.ndarray], mask: np.ndarray) -> np.ndarray:
+    """Точная пошаговая ΔOI без ступенек смены состава бирж.
+
+    Для бара ``i`` суммируются только ``(ex[i] - ex[i-1])`` по биржам,
+    конечным на ОБОИХ барах. Биржа, впервые появившаяся на баре ``i``,
+    исключается из дельты этого бара — уровень не даёт ложного скачка.
+    Результат маскируется ``mask`` (доступность Binance).
+    """
+    n = int(mask.size)
+    delta = np.zeros(n, dtype=np.float64)
+    valid = np.zeros(n, dtype=bool)
+    if n > 1:
+        for arr in arrays:
+            both = np.isfinite(arr[1:]) & np.isfinite(arr[:-1])
+            if both.any():
+                diff = arr[1:] - arr[:-1]
+                delta[1:] += np.where(both, diff, 0.0)
+                valid[1:] |= both
+    out = np.full(n, np.nan, dtype=np.float64)
+    ok = valid & mask
+    out[ok] = delta[ok]
+    return out
+
+
+def _chain_segment(
+    raw_sum: np.ndarray,
+    delta: np.ndarray,
+    coverage: np.ndarray,
+    start: int,
+    end: int,
+    out: np.ndarray,
+) -> None:
+    """Сшивка сегмента от самого полного правого бара (двунаправленная).
+
+    Якорь — правый индекс с максимальным покрытием сегмента: на полном
+    трейлинговом покрытии ``out == raw_sum`` бит-в-бит; при временной потере
+    биржи на последнем (live) баре якорь остаётся на предыдущем баре.
+    """
+    seg_cov = coverage[start : end + 1]
+    max_cov = int(seg_cov.max()) if seg_cov.size else 0
+    matches = np.flatnonzero(seg_cov == max_cov)
+    anchor = start + int(matches[-1]) if matches.size else end
+    out[anchor] = raw_sum[anchor]
+    for i in range(anchor - 1, start - 1, -1):
+        if np.isfinite(delta[i + 1]) and np.isfinite(out[i + 1]):
+            out[i] = out[i + 1] - delta[i + 1]
+        else:
+            out[i] = raw_sum[i]
+    for i in range(anchor + 1, end + 1):
+        if np.isfinite(delta[i]) and np.isfinite(out[i - 1]):
+            out[i] = out[i - 1] + delta[i]
+        else:
+            out[i] = raw_sum[i]
+
+
+def _chain_aggregate(
+    raw_sum: np.ndarray,
+    delta: np.ndarray,
+    coverage: np.ndarray,
+    mask: np.ndarray,
+) -> np.ndarray:
+    """Непрерывный агрегат OI: ``raw_sum`` на якоре, сшивка по ΔOI в сегментах."""
+    n = int(raw_sum.size)
+    out = np.full(n, np.nan, dtype=np.float64)
+    valid = np.isfinite(raw_sum) & mask
+    i = 0
+    while i < n:
+        if not valid[i]:
+            i += 1
+            continue
+        start = i
+        while i < n and valid[i]:
+            i += 1
+        _chain_segment(raw_sum, delta, coverage, start, i - 1, out)
+    return out
+
+
+def _partial_before_ms(
+    coverage: np.ndarray,
+    total: np.ndarray,
+    times_ms: np.ndarray,
+    expected: int,
+) -> int | None:
+    """Первый бар трейлингового полного покрытия (None — если история полная)."""
+    n = int(coverage.size)
+    if expected <= 1 or n == 0:
+        return None
+    full = (coverage == expected) & np.isfinite(total)
+    k = n - 1
+    while k >= 0 and full[k]:
+        k -= 1
+    first_full = k + 1
+    if first_full >= n or first_full <= 0:
+        return None
+    if not np.any(coverage[:first_full] < expected):
+        return None
+    return int(times_ms[first_full])
+
+
+@dataclass
+class _OiAggregate:
+    """Результат агрегации OI (coin + нативный USD)."""
+
+    aligned_coin: dict[str, np.ndarray]
+    aligned_usd: dict[str, np.ndarray]
+    total: np.ndarray
+    total_usd: np.ndarray
+    delta: np.ndarray
+    delta_usd: np.ndarray
+    available_from: int | None
+    coverage_count: np.ndarray
+    partial_before_ms: int | None
+    exchange_from_ms: dict[str, int]
+
+
 def _prepare_oi(
     raw: DashboardRaw, master_index: pd.Index, live_open: int | None
-) -> tuple[
-    dict[str, np.ndarray],
-    dict[str, np.ndarray],
-    pd.Series,
-    pd.Series,
-    int | None,
-    np.ndarray,
-]:
-    """Векторно выравнивает OI (coin и USD) и строит честный агрегат.
+) -> _OiAggregate:
+    """Выравнивает OI (coin и USD) и строит честный непрерывный агрегат.
 
-    Агрегат маскируется конечностью Binance coin-OI: левее первого значения
-    Binance остаётся NaN, чтобы не было ложной ступеньки на границе 30 дней.
+    * ``delta`` — точная pairwise-дельта без ступенек смены состава бирж;
+    * ``total`` — raw-сумма на якоре (правый бар максимального покрытия) и
+      сшивка в обе стороны по ``delta``;
+    * USD-агрегат — только по нативным USD-биржам (Bybit history не имеет USD
+      и не синтезируется из close);
+    * левее первого значения Binance агрегат остаётся NaN.
     """
     master_ts = master_index.to_numpy(dtype=np.int64)
     n = len(master_ts)
@@ -193,8 +334,12 @@ def _prepare_oi(
             aligned_out[ex] = arr
         return aligned_out
 
-    aligned_coin = align_map(raw.oi_by_exchange, raw.live_oi_by_exchange)
-    aligned_usd = align_map(raw.oi_usd_by_exchange, raw.live_oi_usd_by_exchange)
+    aligned_coin = _ordered_map(
+        align_map(raw.oi_by_exchange, raw.live_oi_by_exchange)
+    )
+    aligned_usd = _ordered_map(
+        align_map(raw.oi_usd_by_exchange, raw.live_oi_usd_by_exchange)
+    )
 
     binance = aligned_coin.get("binance")
     oi_available_from: int | None = None
@@ -206,33 +351,52 @@ def _prepare_oi(
         np.isfinite(binance) if binance is not None else np.zeros(n, dtype=bool)
     )
 
-    totals = np.full(n, np.nan, dtype=np.float64)
-    if aligned_coin:
-        stack = np.vstack(list(aligned_coin.values()))
-        sums = np.where(np.isfinite(stack), stack, 0.0).sum(axis=0)
-        totals = np.where(bin_mask, sums, np.nan)
+    coin_arrays = list(aligned_coin.values())
+    coverage = _coverage_count(coin_arrays, n)
+    sums = np.zeros(n, dtype=np.float64)
+    for arr in coin_arrays:
+        sums += np.where(np.isfinite(arr), arr, 0.0)
+    raw_sum = np.where(bin_mask, sums, np.nan)
+    delta = _pairwise_delta(coin_arrays, bin_mask)
+    total = _chain_aggregate(raw_sum, delta, coverage, bin_mask)
 
-    usd_totals = np.full(n, np.nan, dtype=np.float64)
-    if aligned_usd:
-        stack_usd = np.vstack(list(aligned_usd.values()))
-        sums_usd = np.where(np.isfinite(stack_usd), stack_usd, 0.0).sum(axis=0)
-        has_any_usd = np.isfinite(stack_usd).any(axis=0)
-        usd_totals = np.where(bin_mask & has_any_usd, sums_usd, np.nan)
+    binance_usd = aligned_usd.get("binance")
+    bin_usd_mask = (
+        np.isfinite(binance_usd)
+        if binance_usd is not None
+        else np.zeros(n, dtype=bool)
+    )
+    usd_arrays = list(aligned_usd.values())
+    usd_coverage = _coverage_count(usd_arrays, n)
+    sums_usd = np.zeros(n, dtype=np.float64)
+    for arr in usd_arrays:
+        sums_usd += np.where(np.isfinite(arr), arr, 0.0)
+    raw_sum_usd = np.where(bin_usd_mask, sums_usd, np.nan)
+    delta_usd = _pairwise_delta(usd_arrays, bin_usd_mask)
+    total_usd = _chain_aggregate(
+        raw_sum_usd, delta_usd, usd_coverage, bin_usd_mask
+    )
 
-    oi_delta = np.full(n, np.nan, dtype=np.float64)
-    if n > 1:
-        with np.errstate(invalid="ignore"):
-            oi_delta[1:] = totals[1:] - totals[:-1]
-
-    total_series = pd.Series(totals, index=master_index, dtype=float)
-    usd_total_series = pd.Series(usd_totals, index=master_index, dtype=float)
-    return (
-        aligned_coin,
-        aligned_usd,
-        total_series,
-        usd_total_series,
-        oi_available_from,
-        oi_delta,
+    active_coin = [ex for ex, arr in aligned_coin.items() if np.isfinite(arr).any()]
+    exchange_from_ms: dict[str, int] = {}
+    for ex in active_coin:
+        finite_idx = np.flatnonzero(np.isfinite(aligned_coin[ex]))
+        if finite_idx.size:
+            exchange_from_ms[ex] = int(master_ts[int(finite_idx[0])])
+    partial_before = _partial_before_ms(
+        coverage, total, master_ts, len(active_coin)
+    )
+    return _OiAggregate(
+        aligned_coin=aligned_coin,
+        aligned_usd=aligned_usd,
+        total=total,
+        total_usd=total_usd,
+        delta=delta,
+        delta_usd=delta_usd,
+        available_from=oi_available_from,
+        coverage_count=coverage,
+        partial_before_ms=partial_before,
+        exchange_from_ms=exchange_from_ms,
     )
 
 
@@ -330,14 +494,16 @@ def build_dashboard_bundle(
         spot_break_arr = np.zeros(n, dtype=bool)
         spot_cvd_available = False
 
-    (
-        oi_aligned,
-        oi_usd_aligned,
-        oi_total_series,
-        oi_usd_total_series,
-        oi_available_from,
-        oi_delta_arr,
-    ) = _prepare_oi(raw, master_index, live_open)
+    oi_agg = _prepare_oi(raw, master_index, live_open)
+    oi_aligned = oi_agg.aligned_coin
+    oi_usd_aligned = oi_agg.aligned_usd
+    oi_total_series = pd.Series(oi_agg.total, index=master_index, dtype=float)
+    oi_usd_total_series = pd.Series(
+        oi_agg.total_usd, index=master_index, dtype=float
+    )
+    oi_available_from = oi_agg.available_from
+    oi_delta_arr = oi_agg.delta
+    oi_delta_usd_arr = oi_agg.delta_usd
     oi_active = [ex for ex, arr in oi_aligned.items() if np.isfinite(arr).any()]
     oi_usd_active = [
         ex for ex, arr in oi_usd_aligned.items() if np.isfinite(arr).any()
@@ -363,6 +529,11 @@ def build_dashboard_bundle(
             .reindex(master_index)
             .to_numpy(dtype=np.float64, na_value=np.nan)
         )
+    basis_available = bool(
+        premium_basis_pct is not None
+        and premium_basis_pct.size > 0
+        and np.isfinite(premium_basis_pct).any()
+    )
 
     oi_total_arr = oi_total_series.to_numpy(dtype=np.float64, na_value=np.nan)
     oi_usd_total_arr = oi_usd_total_series.to_numpy(
@@ -472,12 +643,17 @@ def build_dashboard_bundle(
         oi_total=oi_total_arr,
         oi_delta=oi_delta_arr,
         oi_usd_total=oi_usd_total_arr,
+        oi_delta_usd=oi_delta_usd_arr,
         oi_by_exchange=dict(oi_aligned),
         oi_usd_by_exchange=dict(oi_usd_aligned),
         oi_usd_active_exchanges=oi_usd_active,
+        oi_coverage_count=oi_agg.coverage_count,
+        oi_partial_before_ms=oi_agg.partial_before_ms,
+        oi_exchange_from_ms=dict(oi_agg.exchange_from_ms),
         funding_times_ms=funding_times_ms,
         funding_rates_pct=funding_rates_pct,
         anchor_open_ms=anchor_open_ms,
         premium_basis_pct=premium_basis_pct,
+        basis_available=basis_available,
     )
 

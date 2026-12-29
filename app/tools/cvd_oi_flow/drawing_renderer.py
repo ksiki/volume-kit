@@ -71,11 +71,20 @@ def _fmt_signed_price(value: float | None) -> str:
 
 
 def _fmt_abs_pct(
-    abs_value: float | None, pct_value: float | None, *, price: bool
+    abs_value: float | None,
+    pct_value: float | None,
+    *,
+    price: bool,
+    oi_unit: str = "coin",
 ) -> str:
     if abs_value is None or not math.isfinite(float(abs_value)):
         return "—"
-    main = _fmt_signed_price(abs_value) if price else fmt_oi(abs_value, signed=True)
+    if price:
+        main = _fmt_signed_price(abs_value)
+    elif str(oi_unit).lower() == "usd":
+        main = fmt_usd(abs_value, signed=True)
+    else:
+        main = fmt_oi(abs_value, signed=True)
     pct_text = (
         fmt_pct(pct_value)
         if pct_value is not None and math.isfinite(float(pct_value))
@@ -84,8 +93,11 @@ def _fmt_abs_pct(
     return f"{main} ({pct_text})"
 
 
-def measure_hud_rows(stats: MeasureStats) -> list[tuple[str, str, str]]:
+def measure_hud_rows(
+    stats: MeasureStats, *, oi_unit: str = "coin"
+) -> list[tuple[str, str, str]]:
     """Строки HUD-карточки: (подпись, значение, тон)."""
+    unit = "usd" if str(oi_unit).lower() == "usd" else "coin"
     return [
         (
             "Цена Δ",
@@ -94,7 +106,12 @@ def measure_hud_rows(stats: MeasureStats) -> list[tuple[str, str, str]]:
         ),
         (
             "OI Δ",
-            _fmt_abs_pct(stats.oi_delta_abs, stats.oi_delta_pct, price=False),
+            _fmt_abs_pct(
+                stats.oi_delta_abs,
+                stats.oi_delta_pct,
+                price=False,
+                oi_unit=unit,
+            ),
             _tone(stats.oi_delta_abs),
         ),
         (
@@ -226,7 +243,15 @@ def build_scene(
             v1, v2 = measure.v1, measure.v2
         else:
             v1 = v2 = None
-        stats = compute_measure_stats(data, ctx.bundle, idx1, idx2, v1=v1, v2=v2)
+        stats = compute_measure_stats(
+            data,
+            ctx.bundle,
+            idx1,
+            idx2,
+            v1=v1,
+            v2=v2,
+            oi_unit=getattr(ctx, "oi_unit", "coin"),
+        )
     return DrawingScene(
         geoms=geoms,
         hlines=hlines,
@@ -393,6 +418,7 @@ def _paint_hline(
         high=geom.high,
         oi_mode=ctx.oi_mode,
         oi_show_exchanges=ctx.oi_show_exchanges,
+        oi_unit=getattr(ctx, "oi_unit", "coin"),
     )
     fm = styles.metrics_mono7_bold
     tag_w = min(max(38.0, float(fm.horizontalAdvance(text)) + 10.0), room)
@@ -558,7 +584,7 @@ def _paint_measure_hud(
     painter.setPen(styles.header_pill_pen)
     painter.setBrush(styles.header_pill_fill)
     painter.drawRoundedRect(card, 4.0, 4.0)
-    rows = measure_hud_rows(stats)
+    rows = measure_hud_rows(stats, oi_unit=getattr(ctx, "oi_unit", "coin"))
     pad = HUD_PAD
     label_font = styles.mono7
     value_font = styles.mono7_bold

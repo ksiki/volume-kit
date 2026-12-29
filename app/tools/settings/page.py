@@ -441,7 +441,9 @@ class SettingsPage(QWidget):
         self._cvd_mode_combo = QComboBox()
         prepare_combo_box(self._cvd_mode_combo)
         self._cvd_mode_combo.addItem("Загруженное окно", "window")
+        self._cvd_mode_combo.addItem("Видимое окно", "visible")
         self._cvd_mode_combo.addItem("Сброс 00:00 UTC", "utc")
+        self._cvd_mode_combo.addItem("Сброс пн 00:00 UTC", "week")
 
         self._cvd_price_combo = QComboBox()
         prepare_combo_box(self._cvd_price_combo)
@@ -452,15 +454,35 @@ class SettingsPage(QWidget):
         prepare_combo_box(self._cvd_oi_combo)
         self._cvd_oi_combo.addItem("Линия", "line")
         self._cvd_oi_combo.addItem("ΔOI гистограмма", "delta")
+        self._cvd_oi_combo.addItem("Линия + ΔOI", "line_delta")
+
+        self._cvd_oi_unit_combo = QComboBox()
+        prepare_combo_box(self._cvd_oi_unit_combo)
+        self._cvd_oi_unit_combo.addItem("Базовая монета (coin)", "coin")
+        self._cvd_oi_unit_combo.addItem("USD-ноционал ($)", "usd")
+
+        self._cvd_bar_delta_cb = QCheckBox(
+            "Bar Delta гистограмма (CVD_SHOW_BAR_DELTA)"
+        )
 
         self._cvd_oi_exchanges_cb = QCheckBox(
             "Показывать OI по биржам (CVD_OI_SHOW_EXCHANGES)"
+        )
+        self._cvd_regime_cb = QCheckBox(
+            "Лента режима потока (CVD_SHOW_REGIME)"
+        )
+        self._cvd_absorption_cb = QCheckBox(
+            "Маркеры абсорбции (CVD_SHOW_ABSORPTION)"
         )
 
         display_form.addRow("Режим CVD (CVD_CVD_MODE):", self._cvd_mode_combo)
         display_form.addRow("Цена (CVD_PRICE_MODE):", self._cvd_price_combo)
         display_form.addRow("OI (CVD_OI_MODE):", self._cvd_oi_combo)
+        display_form.addRow("Единицы OI (CVD_OI_UNIT):", self._cvd_oi_unit_combo)
+        display_form.addRow("", self._cvd_bar_delta_cb)
         display_form.addRow("", self._cvd_oi_exchanges_cb)
+        display_form.addRow("", self._cvd_regime_cb)
+        display_form.addRow("", self._cvd_absorption_cb)
 
         panels_form = QFormLayout()
         panels_form.setSpacing(9)
@@ -473,12 +495,14 @@ class SettingsPage(QWidget):
         self._cvd_show_spot_cb = QCheckBox("Spot CVD (CVD_SHOW_SPOT_CVD)")
         self._cvd_show_fut_cb = QCheckBox("Futures CVD (CVD_SHOW_FUT_CVD)")
         self._cvd_show_funding_cb = QCheckBox("Funding (CVD_SHOW_FUNDING)")
+        self._cvd_show_basis_cb = QCheckBox("Basis / Premium (CVD_SHOW_BASIS)")
 
         panels_form.addRow("Видимые панели:", self._cvd_show_price_cb)
         panels_form.addRow("", self._cvd_show_oi_cb)
         panels_form.addRow("", self._cvd_show_spot_cb)
         panels_form.addRow("", self._cvd_show_fut_cb)
         panels_form.addRow("", self._cvd_show_funding_cb)
+        panels_form.addRow("", self._cvd_show_basis_cb)
 
         grid.addLayout(instrument_form, 0, 0)
         grid.addLayout(display_form, 0, 1)
@@ -576,6 +600,12 @@ class SettingsPage(QWidget):
         self._set_combo_data(
             self._cvd_oi_combo, str(cfg.get("CVD_OI_MODE", "line"))
         )
+        self._set_combo_data(
+            self._cvd_oi_unit_combo, str(cfg.get("CVD_OI_UNIT", "coin"))
+        )
+        self._cvd_bar_delta_cb.setChecked(
+            bool(cfg.get("CVD_SHOW_BAR_DELTA", True))
+        )
         self._cvd_oi_exchanges_cb.setChecked(
             bool(cfg.get("CVD_OI_SHOW_EXCHANGES", False))
         )
@@ -587,6 +617,15 @@ class SettingsPage(QWidget):
         self._cvd_show_fut_cb.setChecked(bool(cfg.get("CVD_SHOW_FUT_CVD", True)))
         self._cvd_show_funding_cb.setChecked(
             bool(cfg.get("CVD_SHOW_FUNDING", True))
+        )
+        self._cvd_show_basis_cb.setChecked(
+            bool(cfg.get("CVD_SHOW_BASIS", False))
+        )
+        self._cvd_regime_cb.setChecked(
+            bool(cfg.get("CVD_SHOW_REGIME", False))
+        )
+        self._cvd_absorption_cb.setChecked(
+            bool(cfg.get("CVD_SHOW_ABSORPTION", False))
         )
         self._cvd_live_cb.setChecked(bool(cfg.get("CVD_LIVE_ENABLED", True)))
 
@@ -698,12 +737,17 @@ class SettingsPage(QWidget):
             "CVD_CVD_MODE": str(self._cvd_mode_combo.currentData() or "window"),
             "CVD_PRICE_MODE": str(self._cvd_price_combo.currentData() or "candles"),
             "CVD_OI_MODE": str(self._cvd_oi_combo.currentData() or "line"),
+            "CVD_OI_UNIT": str(self._cvd_oi_unit_combo.currentData() or "coin"),
+            "CVD_SHOW_BAR_DELTA": self._cvd_bar_delta_cb.isChecked(),
             "CVD_OI_SHOW_EXCHANGES": self._cvd_oi_exchanges_cb.isChecked(),
             "CVD_SHOW_PRICE": self._cvd_show_price_cb.isChecked(),
             "CVD_SHOW_OI": self._cvd_show_oi_cb.isChecked(),
             "CVD_SHOW_SPOT_CVD": self._cvd_show_spot_cb.isChecked(),
             "CVD_SHOW_FUT_CVD": self._cvd_show_fut_cb.isChecked(),
             "CVD_SHOW_FUNDING": self._cvd_show_funding_cb.isChecked(),
+            "CVD_SHOW_BASIS": self._cvd_show_basis_cb.isChecked(),
+            "CVD_SHOW_REGIME": self._cvd_regime_cb.isChecked(),
+            "CVD_SHOW_ABSORPTION": self._cvd_absorption_cb.isChecked(),
             "CVD_LIVE_ENABLED": self._cvd_live_cb.isChecked(),
             "LIQ_HEATMAP_QUERY": self._liq_query_edit.text().strip().lstrip("?&").strip(),
             "OB_HEATMAP_QUERY": self._ob_query_edit.text().strip().lstrip("?&").strip(),

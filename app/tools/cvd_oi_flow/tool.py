@@ -419,9 +419,8 @@ class CvdOiFlowTool(BaseTool):
                 self._bundle = None
                 self._schedule_live()
             return
-        if not self._rebuild_from_cached(params):
-            if self._page_visible:
-                self.start_fetch("full", manual=False)
+        if not self._rebuild_from_cached(params) and self._page_visible:
+            self.start_fetch("full", manual=False)
         self._schedule_live()
 
     def _on_page_state_saved(self) -> None:

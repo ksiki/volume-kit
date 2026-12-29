@@ -41,12 +41,27 @@ class SpotKlinesResult:
 
 @dataclass(frozen=True)
 class OIHistoryResult:
-    """История OI одной биржи (coin-серия + опциональный USD-ноционал)."""
+    """История OI одной биржи (coin-серия + опциональный USD-ноционал).
+
+    ``exhausted`` — True, только когда биржа реально перестала отдавать более
+    старые страницы (короткая страница/пустой курсор/достигнут desired_start
+    или retention-лимит), а НЕ когда исчерпан лимит ``max_pages``.
+    """
 
     series: pd.Series
     available: bool
     limited_before_ms: int | None = None
     error: str | None = None
+    usd_series: pd.Series | None = None
+    exhausted: bool = False
+
+
+@dataclass(frozen=True)
+class OIHistoryFetchResult:
+    """Низкоуровневый результат клиента OI: серия + признак исчерпания истории."""
+
+    series: pd.Series
+    exhausted: bool = False
     usd_series: pd.Series | None = None
 
 

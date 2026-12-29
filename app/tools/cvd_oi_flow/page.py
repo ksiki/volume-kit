@@ -27,7 +27,6 @@ from app.tools.cvd_oi_flow.chart_widget import CvdOiFlowChart
 from app.tools.cvd_oi_flow.drawings import (
     TOOL_CURSOR,
     TOOL_HLINE,
-    TOOL_MEASURE,
     TOOL_TREND,
     TOOL_VLINE,
 )
@@ -44,12 +43,22 @@ log = logging.getLogger(__name__)
 
 SAVE_DEBOUNCE_MS = 300
 _TIMEFRAMES = ("5m", "15m", "1h", "4h")
+_CVD_MODES = ("window", "visible", "utc", "week")
 _PANEL_CONFIG_KEYS: dict[str, str] = {
     "price": "CVD_SHOW_PRICE",
     "oi": "CVD_SHOW_OI",
     "spot_cvd": "CVD_SHOW_SPOT_CVD",
     "fut_cvd": "CVD_SHOW_FUT_CVD",
     "funding": "CVD_SHOW_FUNDING",
+    "basis": "CVD_SHOW_BASIS",
+}
+_PANEL_CFG_ATTRS: dict[str, str] = {
+    "CVD_SHOW_PRICE": "cvd_show_price",
+    "CVD_SHOW_OI": "cvd_show_oi",
+    "CVD_SHOW_SPOT_CVD": "cvd_show_spot_cvd",
+    "CVD_SHOW_FUT_CVD": "cvd_show_fut_cvd",
+    "CVD_SHOW_FUNDING": "cvd_show_funding",
+    "CVD_SHOW_BASIS": "cvd_show_basis",
 }
 
 
@@ -127,7 +136,9 @@ class CvdOiFlowPage(QWidget):
         panel_lay.addWidget(self.chart)
         root.addWidget(panel, 1)
 
-    def _make_display_combo(self, items: list[tuple[str, str]]) -> QComboBox:
+    def _make_display_combo(
+        self, items: list[tuple[str, str]], handler=None
+    ) -> QComboBox:
         """Компактный QComboBox, который не обрезает русские подписи."""
         combo = QComboBox()
         prepare_combo_box(combo)
@@ -138,7 +149,7 @@ class CvdOiFlowPage(QWidget):
         )
         combo.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         combo.setMinimumWidth(max(84, combo.sizeHint().width()))
-        combo.currentIndexChanged.connect(self._on_display_changed)
+        combo.currentIndexChanged.connect(handler or self._on_display_changed)
         return combo
 
     def _build_toolbar(self) -> QFrame:
@@ -174,17 +185,20 @@ class CvdOiFlowPage(QWidget):
         cvd_label = QLabel("CVD")
         cvd_label.setObjectName("OiToolbarLabel")
         row1.addWidget(cvd_label)
-        self._cvd_mode_buttons: dict[str, QPushButton] = {}
-        for mode, text, tip in (
-            ("window", "Окно", "Накопление от первого загруженного бара"),
-            ("utc", "00:00 UTC", "Сброс накопленной дельты в 00:00 UTC"),
-        ):
-            btn = self._make_chip(text, tip)
-            btn.clicked.connect(
-                lambda _checked=False, value=mode: self._on_cvd_mode_clicked(value)
-            )
-            self._cvd_mode_buttons[mode] = btn
-            row1.addWidget(btn)
+        self._cvd_anchor_combo = self._make_display_combo(
+            [
+                ("Окно", "window"),
+                ("Видимое", "visible"),
+                ("День UTC", "utc"),
+                ("Неделя UTC", "week"),
+            ],
+            handler=self._on_cvd_mode_combo_changed,
+        )
+        self._cvd_anchor_combo.setToolTip(
+            "Якорь CVD: Окно — от первого загруженного бара; Видимое — от первого "
+            "бара видимой области; День/Неделя UTC — сброс в 00:00 UTC"
+        )
+        row1.addWidget(self._cvd_anchor_combo)
 
         sep2 = QFrame()
         sep2.setObjectName("SidebarDivider")
@@ -204,16 +218,9 @@ class CvdOiFlowPage(QWidget):
         oi_label.setObjectName("OiToolbarLabel")
         row1.addWidget(oi_label)
         self._oi_combo = self._make_display_combo(
-            [("Линия", "line"), ("ΔOI", "delta")]
+            [("Линия", "line"), ("ΔOI", "delta"), ("Линия + ΔOI", "line_delta")]
         )
         row1.addWidget(self._oi_combo)
-
-        self._oi_exchanges_cb = QCheckBox("Биржи OI")
-        self._oi_exchanges_cb.setToolTip(
-            "Показывать Binance/Bybit/OKX OI. В режиме линии кривые переводятся в % изменения"
-        )
-        self._oi_exchanges_cb.toggled.connect(self._on_display_changed)
-        row1.addWidget(self._oi_exchanges_cb)
 
         self._panels_btn = QPushButton("Панели ▾")
         self._panels_btn.setObjectName("FilterChip")
@@ -234,9 +241,53 @@ class CvdOiFlowPage(QWidget):
         repolish(self._panels_btn)
         row1.addWidget(self._panels_btn)
 
+        self._layers_btn = QPushButton("Слои ▾")
+        self._layers_btn.setObjectName("FilterChip")
+        self._layers_btn.setMinimumHeight(26)
+        self._layers_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._layers_menu = QMenu(self._layers_btn)
+        self._bar_delta_action = self._layers_menu.addAction("Bar Delta (Δ бара)")
+        self._bar_delta_action.setCheckable(True)
+        self._bar_delta_action.setChecked(
+            bool(DEFAULT_CONFIG["CVD_SHOW_BAR_DELTA"])
+        )
+        self._bar_delta_action.toggled.connect(self._on_display_changed)
+        self._oi_exchanges_action = self._layers_menu.addAction("Биржи OI")
+        self._oi_exchanges_action.setCheckable(True)
+        self._oi_exchanges_action.setToolTip(
+            "Показывать Binance/Bybit/OKX OI. В режиме линии кривые переводятся "
+            "в % изменения; в USD-режиме — только биржи с нативным USD OI"
+        )
+        self._oi_exchanges_action.toggled.connect(self._on_display_changed)
+        self._oi_unit_action = self._layers_menu.addAction("OI в USD ($)")
+        self._oi_unit_action.setCheckable(True)
+        self._oi_unit_action.setToolTip(
+            "Единицы панели OI: базовая монета или нативный USD-ноционал "
+            "(Binance + OKX; Bybit history USD не отдаёт)"
+        )
+        self._oi_unit_action.toggled.connect(self._on_display_changed)
+        self._regime_action = self._layers_menu.addAction("Режим OI (лента)")
+        self._regime_action.setCheckable(True)
+        self._regime_action.setToolTip(
+            "Строго причинная 5px лента режима потока рынка внизу панели Price "
+            "(Long Build / Short Build / Short Cover / Long Flush)"
+        )
+        self._regime_action.toggled.connect(self._on_display_changed)
+        self._absorption_action = self._layers_menu.addAction("Абсорбция")
+        self._absorption_action.setCheckable(True)
+        self._absorption_action.setToolTip(
+            "Ромбы абсорбции на панели Price: тяжёлая агрессия при "
+            "остановившемся теле свечи или rejection/trap-закрытии"
+        )
+        self._absorption_action.toggled.connect(self._on_display_changed)
+        self._layers_btn.clicked.connect(self._show_layers_menu)
+        repolish(self._layers_btn)
+        row1.addWidget(self._layers_btn)
+
 
         row1.addStretch(1)
 
+        # Статус-бейдж и Live вынесены в row2: row1 должен помещаться в 1000px.
         self._status_lbl = QLabel("Готово к загрузке")
         self._status_lbl.setObjectName("OiStatusBadge")
         self._status_lbl.setProperty("state", "ok")
@@ -254,30 +305,32 @@ class CvdOiFlowPage(QWidget):
         )
         self._live_cb.toggled.connect(self._on_live_toggled)
 
-        self._refresh_btn = QPushButton("↻ Обновить")
+        self._refresh_btn = QPushButton("↻")
         self._refresh_btn.setObjectName("SecondaryBtn")
         self._refresh_btn.setFixedHeight(28)
+        self._refresh_btn.setMinimumWidth(30)
         self._refresh_btn.setSizePolicy(
             QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed
         )
         self._refresh_btn.setToolTip(
-            "Полностью обновить данные: Binance Futures/Spot, OI и funding"
+            "Обновить данные полностью: Binance Futures/Spot, OI (Binance/Bybit/OKX) "
+            "и funding.\nOKX отдаёт только последние ~1440 баров на период "
+            "(15m — ~15 дней, 1h — ~60 дней): глубже истории у API нет."
         )
         self._refresh_btn.clicked.connect(self.refresh_requested.emit)
 
-        self._reset_btn = QPushButton("↺ Сброс")
+        self._reset_btn = QPushButton("↺")
         self._reset_btn.setObjectName("SecondaryBtn")
         self._reset_btn.setFixedHeight(28)
+        self._reset_btn.setMinimumWidth(30)
         self._reset_btn.setSizePolicy(
             QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed
         )
         self._reset_btn.setToolTip(
-            "Сбросить режимы и панели CVD & OI Flow к значениям по умолчанию"
+            "Сбросить режимы, слои и панели CVD & OI Flow к значениям по умолчанию"
         )
         self._reset_btn.clicked.connect(self._reset_toolbar_defaults)
 
-        row1.addWidget(self._status_lbl)
-        row1.addWidget(self._live_cb)
         row1.addWidget(self._refresh_btn)
         row1.addWidget(self._reset_btn)
         outer.addLayout(row1)
@@ -298,18 +351,22 @@ class CvdOiFlowPage(QWidget):
         sep3.setFixedHeight(20)
         row2.addWidget(sep3)
 
-        # Stage 4: компактные чипы инструментов рисования.
+        # Stage 4/5A: компактные чипы инструментов рисования.
+        # Линейка потока рынка — СКМ-клик/драг, Shift+ЛКМ-драг или клавиша M
+        # (отдельный чип убран для экономии ширины row2).
         self._tool_buttons: dict[str, QPushButton] = {}
         for mode, text, tip in (
             (TOOL_CURSOR, "Курсор", "Выбор и перетаскивание рисунков (Esc)"),
-            (TOOL_HLINE, "Уровень", "Горизонтальный уровень на панели (H)"),
+            (
+                TOOL_HLINE,
+                "Уровень",
+                (
+                    "Горизонтальный уровень на панели (H). Линейка: СКМ-клик/драг, "
+                    "Shift+ЛКМ-драг или M"
+                ),
+            ),
             (TOOL_TREND, "Тренд", "Трендовая линия по двум точкам (T)"),
             (TOOL_VLINE, "Вертикаль", "Вертикальная линия на все панели (V)"),
-            (
-                TOOL_MEASURE,
-                "Линейка",
-                "Замер потока рынка: цена/OI/CVD (M или Shift+перетаскивание)",
-            ),
         ):
             btn = self._make_chip(text, tip)
             btn.setProperty("active", mode == TOOL_CURSOR)
@@ -321,6 +378,9 @@ class CvdOiFlowPage(QWidget):
             row2.addWidget(btn)
 
         row2.addStretch(1)
+
+        row2.addWidget(self._status_lbl)
+        row2.addWidget(self._live_cb)
 
         self._clear_drawings_btn = QPushButton("Очистить")
         self._clear_drawings_btn.setObjectName("SecondaryBtn")
@@ -393,11 +453,28 @@ class CvdOiFlowPage(QWidget):
             oi_mode = self._cfg_str("cvd_oi_mode", "CVD_OI_MODE")
             self._set_combo_data(self._price_combo, price_mode)
             self._set_combo_data(self._oi_combo, oi_mode)
-            with QSignalBlocker(self._oi_exchanges_cb):
-                self._oi_exchanges_cb.setChecked(
+            with QSignalBlocker(self._oi_exchanges_action):
+                self._oi_exchanges_action.setChecked(
                     self._cfg_bool(
                         "cvd_oi_show_exchanges", "CVD_OI_SHOW_EXCHANGES"
                     )
+                )
+            with QSignalBlocker(self._bar_delta_action):
+                self._bar_delta_action.setChecked(
+                    self._cfg_bool("cvd_show_bar_delta", "CVD_SHOW_BAR_DELTA")
+                )
+            with QSignalBlocker(self._oi_unit_action):
+                self._oi_unit_action.setChecked(
+                    self._cfg_str("cvd_oi_unit", "CVD_OI_UNIT").strip().lower()
+                    == "usd"
+                )
+            with QSignalBlocker(self._regime_action):
+                self._regime_action.setChecked(
+                    self._cfg_bool("cvd_show_regime", "CVD_SHOW_REGIME")
+                )
+            with QSignalBlocker(self._absorption_action):
+                self._absorption_action.setChecked(
+                    self._cfg_bool("cvd_show_absorption", "CVD_SHOW_ABSORPTION")
                 )
             self._panel_weights = self._cfg_panel_weights()
             for key, action in self._panel_actions.items():
@@ -406,13 +483,7 @@ class CvdOiFlowPage(QWidget):
                     action.setChecked(
                         bool(
                             self._cfg_bool(
-                                {
-                                    "CVD_SHOW_PRICE": "cvd_show_price",
-                                    "CVD_SHOW_OI": "cvd_show_oi",
-                                    "CVD_SHOW_SPOT_CVD": "cvd_show_spot_cvd",
-                                    "CVD_SHOW_FUT_CVD": "cvd_show_fut_cvd",
-                                    "CVD_SHOW_FUNDING": "cvd_show_funding",
-                                }[config_key],
+                                _PANEL_CFG_ATTRS[config_key],
                                 config_key,
                             )
                         )
@@ -434,7 +505,7 @@ class CvdOiFlowPage(QWidget):
     def _set_combo_data(combo: QComboBox, value: str) -> None:
         index = combo.findData(value)
         with QSignalBlocker(combo):
-            combo.setCurrentIndex(index if index >= 0 else 0)
+            combo.setCurrentIndex(max(index, 0))
 
     def _set_timeframe_ui(self, timeframe: str) -> None:
         tf = timeframe if timeframe in _TIMEFRAMES else "1h"
@@ -444,10 +515,8 @@ class CvdOiFlowPage(QWidget):
             repolish(btn)
 
     def _set_cvd_mode_ui(self, mode: str) -> None:
-        clean = mode if mode in ("window", "utc") else "window"
-        for key, btn in self._cvd_mode_buttons.items():
-            btn.setProperty("active", key == clean)
-            repolish(btn)
+        clean = mode if mode in _CVD_MODES else "window"
+        self._set_combo_data(self._cvd_anchor_combo, clean)
 
     def _panel_visibility(self) -> dict[str, bool]:
         return {
@@ -461,7 +530,11 @@ class CvdOiFlowPage(QWidget):
         self.chart.set_display_modes(
             price_mode=price_mode,
             oi_mode=oi_mode,
-            oi_show_exchanges=self._oi_exchanges_cb.isChecked(),
+            oi_show_exchanges=self._oi_exchanges_action.isChecked(),
+            oi_unit="usd" if self._oi_unit_action.isChecked() else "coin",
+            show_bar_delta=self._bar_delta_action.isChecked(),
+            show_regime=self._regime_action.isChecked(),
+            show_absorption=self._absorption_action.isChecked(),
         )
         self.chart.set_panel_visibility(self._panel_visibility())
         self.chart.set_panel_weights(self._panel_weights)
@@ -490,6 +563,11 @@ class CvdOiFlowPage(QWidget):
             self._panels_btn.mapToGlobal(self._panels_btn.rect().bottomLeft())
         )
 
+    def _show_layers_menu(self) -> None:
+        self._layers_menu.exec(
+            self._layers_btn.mapToGlobal(self._layers_btn.rect().bottomLeft())
+        )
+
     def _on_tf_clicked(self, timeframe: str) -> None:
         if timeframe == self._tf:
             return
@@ -498,10 +576,12 @@ class CvdOiFlowPage(QWidget):
         self._save_toolbar_state()
         self.timeframe_changed.emit(timeframe)
 
-    def _on_cvd_mode_clicked(self, mode: str) -> None:
+    def _on_cvd_mode_combo_changed(self, _value: object = None) -> None:
+        mode = str(self._cvd_anchor_combo.currentData() or "window")
+        if mode not in _CVD_MODES:
+            mode = "window"
         if mode == self._params.cvd_mode:
             return
-        self._set_cvd_mode_ui(mode)
         self._params = replace(self._params, cvd_mode=mode)
         self._save_toolbar_state()
         self.cvd_mode_changed.emit(mode)
@@ -584,7 +664,11 @@ class CvdOiFlowPage(QWidget):
             "CVD_CVD_MODE": self._params.cvd_mode,
             "CVD_PRICE_MODE": str(self._price_combo.currentData() or "candles"),
             "CVD_OI_MODE": str(self._oi_combo.currentData() or "line"),
-            "CVD_OI_SHOW_EXCHANGES": self._oi_exchanges_cb.isChecked(),
+            "CVD_OI_UNIT": "usd" if self._oi_unit_action.isChecked() else "coin",
+            "CVD_OI_SHOW_EXCHANGES": self._oi_exchanges_action.isChecked(),
+            "CVD_SHOW_BAR_DELTA": self._bar_delta_action.isChecked(),
+            "CVD_SHOW_REGIME": self._regime_action.isChecked(),
+            "CVD_SHOW_ABSORPTION": self._absorption_action.isChecked(),
             "CVD_LIVE_ENABLED": self._live_cb.isChecked(),
         }
         for key, action in self._panel_actions.items():
@@ -622,9 +706,25 @@ class CvdOiFlowPage(QWidget):
             self._set_combo_data(
                 self._oi_combo, str(DEFAULT_CONFIG["CVD_OI_MODE"])
             )
-            with QSignalBlocker(self._oi_exchanges_cb):
-                self._oi_exchanges_cb.setChecked(
+            with QSignalBlocker(self._oi_exchanges_action):
+                self._oi_exchanges_action.setChecked(
                     bool(DEFAULT_CONFIG["CVD_OI_SHOW_EXCHANGES"])
+                )
+            with QSignalBlocker(self._bar_delta_action):
+                self._bar_delta_action.setChecked(
+                    bool(DEFAULT_CONFIG["CVD_SHOW_BAR_DELTA"])
+                )
+            with QSignalBlocker(self._oi_unit_action):
+                self._oi_unit_action.setChecked(
+                    str(DEFAULT_CONFIG["CVD_OI_UNIT"]).strip().lower() == "usd"
+                )
+            with QSignalBlocker(self._regime_action):
+                self._regime_action.setChecked(
+                    bool(DEFAULT_CONFIG["CVD_SHOW_REGIME"])
+                )
+            with QSignalBlocker(self._absorption_action):
+                self._absorption_action.setChecked(
+                    bool(DEFAULT_CONFIG["CVD_SHOW_ABSORPTION"])
                 )
             for key, action in self._panel_actions.items():
                 with QSignalBlocker(action):
@@ -759,12 +859,12 @@ class CvdOiFlowPage(QWidget):
 
     # ==================== ВИДИМОСТЬ ====================
 
-    def showEvent(self, event) -> None:  # noqa: N802 - Qt API
+    def showEvent(self, event) -> None:
         super().showEvent(event)
         self.set_page_visible(True)
         self.visibility_changed.emit(True)
 
-    def hideEvent(self, event) -> None:  # noqa: N802 - Qt API
+    def hideEvent(self, event) -> None:
         super().hideEvent(event)
         self.set_page_visible(False)
         self.visibility_changed.emit(False)

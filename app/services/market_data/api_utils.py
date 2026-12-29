@@ -36,6 +36,9 @@ BYBIT_OI_LIMIT = 200
 BYBIT_MAX_PAGES = 30
 OKX_OI_LIMIT = 100
 OKX_MAX_PAGES = 30
+# OKX отдаёт максимум ~1440 последних баров на любой period (проверено live:
+# 5m=1439, 15m=1440, 1H=1444, 4H=1440 строк); глубже истории у API нет.
+OKX_OI_MAX_BARS = 1440
 BINANCE_OI_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
 SECONDARY_RECOVERY_COOLDOWN_MS = 5 * 60 * 1000
 MAX_OI_PAGES = 80

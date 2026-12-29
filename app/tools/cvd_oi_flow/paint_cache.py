@@ -40,10 +40,13 @@ def theme_token() -> tuple:
 class PaintStyles:
     """Предсозданные кисти/перья/шрифты, переиспользуемые между paintEvent."""
 
+    TEXT_WIDTH_CACHE_MAX = 512
+
     def __init__(self) -> None:
         self._colors: dict[str, QColor] = {}
         self._fills: dict[tuple[str, int], QColor] = {}
         self._pens: dict[tuple[str, float, Qt.PenStyle], QPen] = {}
+        self._text_widths: dict[tuple[str, str], int] = {}
 
         self.surface_color = self.qcolor(PALETTE["surface"])
         self.text_color = self.qcolor(PALETTE["text"])
@@ -58,6 +61,9 @@ class PaintStyles:
         self.zone_fill = self.fill(PALETTE["text_muted"], 16)
         self.hist_up_fill = self.fill(PALETTE["ok"], 205)
         self.hist_down_fill = self.fill(PALETTE["err"], 205)
+        # Полупрозрачные бары ΔOI / Bar Delta (фон под линией панели).
+        self.hist_soft_up_fill = self.fill(PALETTE["ok"], 85)
+        self.hist_soft_down_fill = self.fill(PALETTE["err"], 85)
         self.candle_up_fill = self.fill(PALETTE["ok"], 230)
         self.candle_down_fill = self.fill(PALETTE["err"], 230)
 
@@ -72,6 +78,8 @@ class PaintStyles:
         self.zero_pen = self.pen(ZERO_COLOR, 1.0, Qt.PenStyle.DashLine)
         self.utc_pen = self.pen(UTC_MARK_COLOR, 1.0, Qt.PenStyle.DashLine)
         self.crosshair_pen = self.pen(ZERO_COLOR, 1.0, Qt.PenStyle.DashLine)
+        self.band_baseline_pen = self.pen(ZERO_COLOR, 1.0, Qt.PenStyle.DotLine)
+        self.partial_pen = QPen(with_alpha(ZERO_COLOR, 150), 1.0, Qt.PenStyle.DashLine)
 
         self.candle_up_pen = self.pen(PALETTE["ok"], 1.0)
         self.candle_down_pen = self.pen(PALETTE["err"], 1.0)
@@ -153,6 +161,17 @@ class PaintStyles:
             cached = QPen(self.qcolor(color), float(width), style)
             self._pens[key] = cached
         return cached
+
+    def text_width(self, fm_key: str, fm: QFontMetrics, text: str) -> float:
+        """Ограниченный кэш ``QFontMetrics.horizontalAdvance`` (max 512 записей)."""
+        key = (fm_key, text)
+        value = self._text_widths.get(key)
+        if value is None:
+            if len(self._text_widths) >= self.TEXT_WIDTH_CACHE_MAX:
+                self._text_widths.clear()
+            value = int(fm.horizontalAdvance(text))
+            self._text_widths[key] = value
+        return float(value)
 
 
 def build_styles() -> PaintStyles:

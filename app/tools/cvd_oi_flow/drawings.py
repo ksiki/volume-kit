@@ -40,6 +40,8 @@ MEASURE_COLOR = "#38BDF8"
 HANDLE_HIT_PX = 7.0
 BODY_HIT_PX = 6.0
 MAGNET_PX = 8.0
+# Порог перехода СКМ-клика в драг-линейку (px).
+MMB_DRAG_THRESHOLD_PX = 4.0
 
 
 def new_drawing_id() -> str:
@@ -623,6 +625,7 @@ def compute_measure_stats(
     idx2: int = 0,
     v1: float | None = None,
     v2: float | None = None,
+    oi_unit: str = "coin",
 ) -> MeasureStats:
     """Статистика линейки между барами ``idx1`` и ``idx2``.
 
@@ -683,8 +686,12 @@ def compute_measure_stats(
 
     oi_abs: float | None = None
     oi_pct: float | None = None
-    o1 = float(data.oi_total[i1])
-    o2 = float(data.oi_total[i2])
+    use_usd = str(oi_unit).lower() == "usd"
+    oi_arr = getattr(data, "oi_total_usd", None) if use_usd else None
+    if oi_arr is None or int(np.asarray(oi_arr).size) != n:
+        oi_arr = data.oi_total
+    o1 = float(oi_arr[i1])
+    o2 = float(oi_arr[i2])
     if math.isfinite(o1) and math.isfinite(o2):
         oi_abs = o2 - o1
         if o1 > 0.0:

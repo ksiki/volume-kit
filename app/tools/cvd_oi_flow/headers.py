@@ -10,7 +10,14 @@ import numpy as np
 
 from app.services.cvd_oi_flow.models import DashboardBundle
 from app.tools.cvd_oi_flow.chart_data import ChartData
+from app.tools.cvd_oi_flow.cvd_anchor import (
+    index_for_ts,
+    rebase_at_index,
+    rebase_visible,
+)
 from app.tools.cvd_oi_flow.labels import (
+    ABSORPTION_BUY_COLOR,
+    ABSORPTION_SELL_COLOR,
     EXCHANGE_COLORS,
     EXCHANGE_SHORT,
     FUNDING_NEGATIVE,
@@ -18,6 +25,8 @@ from app.tools.cvd_oi_flow.labels import (
     FUT_CVD_COLOR,
     OI_AGGREGATE_COLOR,
     PANEL_TITLES,
+    REGIME_COLORS,
+    REGIME_LABELS,
     SPOT_CVD_COLOR,
     fmt_countdown,
     fmt_oi,
@@ -25,6 +34,7 @@ from app.tools.cvd_oi_flow.labels import (
     fmt_price_readout,
     fmt_rate,
     fmt_usd,
+    format_anchor,
     format_utc_time,
 )
 from app.ui.theme import PALETTE
@@ -60,15 +70,26 @@ def _sign_color(value: float) -> str:
 
 
 def oi_pct_bases(
-    data: ChartData, bundle: DashboardBundle, first: int, last: int
+    data: ChartData,
+    bundle: DashboardBundle,
+    first: int,
+    last: int,
+    oi_unit: str = "coin",
 ) -> list[tuple[str, str | None, str, float, float, np.ndarray]]:
     """Общие базы % изменения OI от первого валидного бара окна [first, last].
 
     Возвращает список ``(label, exchange, color, width, base, full_pct)``;
     используется и отрисовкой кривых (``draw_oi_pct_lines``), и заголовком OI,
-    чтобы значения readout'а совпадали с графиком.
+    чтобы значения readout'а совпадали с графиком. В USD-режиме берутся только
+    USD-активные биржи и их нативные USD-серии.
     """
-    active = list(bundle.oi_active_exchanges) if bundle is not None else []
+    usd = str(oi_unit).lower() == "usd"
+    if bundle is not None:
+        active = list(
+            bundle.oi_usd_active_exchanges if usd else bundle.oi_active_exchanges
+        )
+    else:
+        active = []
     definitions: list[tuple[str, str | None, str, float]] = [
         ("Aggregate", None, OI_AGGREGATE_COLOR, 2.0)
     ]
@@ -83,7 +104,7 @@ def oi_pct_bases(
         )
     result: list[tuple[str, str | None, str, float, float, np.ndarray]] = []
     for label, exchange, color, width in definitions:
-        source = data.oi_series(exchange)
+        source = data.oi_series(exchange, "usd" if usd else "coin")
         window = source[first:last + 1]
         if window.size == 0:
             continue
@@ -129,7 +150,13 @@ def _fallback_header(title: str, message: str = "—") -> PanelHeader:
     return PanelHeader(title, (HeaderToken(message, _MUTED),))
 
 
-def _price_header(data: ChartData, index: int) -> PanelHeader:
+def _price_header(
+    data: ChartData,
+    index: int,
+    *,
+    show_regime: bool = False,
+    show_absorption: bool = False,
+) -> PanelHeader:
     open_v = float(data.open[index])
     high_v = float(data.high[index])
     low_v = float(data.low[index])
@@ -151,6 +178,21 @@ def _price_header(data: ChartData, index: int) -> PanelHeader:
     if data.is_live(index):
         progress = max(0, min(100, round(data.live_progress * 100.0)))
         tokens.append(HeaderToken(f"LIVE {progress}%", PALETTE["warn"]))
+    if show_regime:
+        codes = data.regime_codes()
+        code = int(codes[index]) if 0 <= index < codes.size else 0
+        label = REGIME_LABELS.get(code)
+        if label:
+            tokens.append(
+                HeaderToken(label, REGIME_COLORS.get(code, _MUTED))
+            )
+    if show_absorption:
+        _flags, side, _strength = data.absorption()
+        value = int(side[index]) if 0 <= index < side.size else 0
+        if value < 0:
+            tokens.append(HeaderToken("Абсорбция ▲", ABSORPTION_SELL_COLOR))
+        elif value > 0:
+            tokens.append(HeaderToken("Абсорбция ▼", ABSORPTION_BUY_COLOR))
     return PanelHeader(PANEL_TITLES["price"], tuple(tokens))
 
 
@@ -167,6 +209,12 @@ def _oi_missing_token(
     return "—"
 
 
+def _fmt_oi_unit(value: float, unit: str, *, signed: bool) -> str:
+    if str(unit).lower() == "usd":
+        return fmt_usd(value, signed=signed)
+    return fmt_oi(value, signed=signed)
+
+
 def _oi_header(
     data: ChartData,
     bundle: DashboardBundle,
@@ -175,25 +223,38 @@ def _oi_header(
     last: int,
     oi_mode: str,
     oi_show_exchanges: bool,
+    oi_unit: str = "coin",
 ) -> PanelHeader:
+    usd = str(oi_unit).lower() == "usd"
+    unit = "usd" if usd else "coin"
     base = (bundle.base_asset or "").strip()
-    active = list(bundle.oi_active_exchanges) if bundle is not None else []
-    delta_value = data.oi_delta[index]
-    total_value = data.oi_total[index]
+    if bundle is not None:
+        active = list(
+            bundle.oi_usd_active_exchanges if usd else bundle.oi_active_exchanges
+        )
+    else:
+        active = []
+    delta_arr = data.oi_delta_for(unit)
+    total_arr = data.oi_total_for(unit)
+    delta_value = delta_arr[index] if 0 <= index < delta_arr.size else np.nan
+    total_value = total_arr[index] if 0 <= index < total_arr.size else np.nan
+    exch_map = data.oi_usd_by_exchange if usd else data.oi_by_exchange
 
     if oi_mode == "delta":
         title = "OI Δ"
         if not _finite(delta_value):
             return _fallback_header(title, _oi_missing_token(data, bundle, index))
         value = float(delta_value)
+        agg_text = (
+            f"Aggregate {fmt_usd(value, signed=True)}"
+            if usd
+            else f"Aggregate {fmt_oi(value, signed=True)} {base}".strip()
+        )
         tokens: list[HeaderToken] = [
-            HeaderToken(
-                f"Aggregate {fmt_oi(value, signed=True)} {base}".strip(),
-                OI_AGGREGATE_COLOR,
-            )
+            HeaderToken(agg_text, OI_AGGREGATE_COLOR)
         ]
-        if index > 0:
-            prev = data.oi_total[index - 1]
+        if index > 0 and index - 1 < total_arr.size:
+            prev = total_arr[index - 1]
             if _finite(prev) and float(prev) > 0.0:
                 pct = value / float(prev) * 100.0
                 tokens.append(
@@ -201,7 +262,7 @@ def _oi_header(
                 )
         if oi_show_exchanges:
             for ex in active:
-                arr = data.oi_by_exchange.get(ex)
+                arr = exch_map.get(ex)
                 if arr is None or index <= 0 or index >= arr.size:
                     continue
                 cur = arr[index]
@@ -212,7 +273,7 @@ def _oi_header(
                 tokens.append(
                     HeaderToken(
                         f"{EXCHANGE_SHORT.get(ex, ex)} "
-                        f"{fmt_oi(ex_delta, signed=True)}",
+                        f"{_fmt_oi_unit(ex_delta, unit, signed=True)}",
                         EXCHANGE_COLORS.get(ex, _MUTED),
                     )
                 )
@@ -220,7 +281,7 @@ def _oi_header(
 
     if oi_show_exchanges:
         title = "OI Δ%"
-        series = oi_pct_bases(data, bundle, first, last)
+        series = oi_pct_bases(data, bundle, first, last, oi_unit=unit)
         if not series:
             return _fallback_header(title, _oi_missing_token(data, bundle, index))
         tokens = []
@@ -241,24 +302,24 @@ def _oi_header(
     if not _finite(total_value):
         return _fallback_header(title, _oi_missing_token(data, bundle, index))
     value = float(total_value)
-    tokens = [
-        HeaderToken(
-            f"Aggregate {fmt_oi(value, signed=False)} {base}".strip(),
-            OI_AGGREGATE_COLOR,
-        )
-    ]
+    if usd:
+        usd_names = "+".join(EXCHANGE_SHORT.get(ex, ex) for ex in active) or "USD"
+        agg_text = f"Aggregate {fmt_usd(value, signed=False)} ({usd_names})"
+    else:
+        agg_text = f"Aggregate {fmt_oi(value, signed=False)} {base}".strip()
+    tokens = [HeaderToken(agg_text, OI_AGGREGATE_COLOR)]
     if _finite(delta_value):
         delta = float(delta_value)
-        delta_text = f"ΔOI {fmt_oi(delta, signed=True)}"
-        if index > 0:
-            prev = data.oi_total[index - 1]
+        delta_text = f"ΔOI {_fmt_oi_unit(delta, unit, signed=True)}"
+        if index > 0 and index - 1 < total_arr.size:
+            prev = total_arr[index - 1]
             if _finite(prev) and float(prev) > 0.0:
                 pct = delta / float(prev) * 100.0
                 delta_text += f" ({fmt_pct(pct, 2)})"
         tokens.append(HeaderToken(delta_text, _sign_color(delta)))
     if oi_show_exchanges:
         for ex in active:
-            arr = data.oi_by_exchange.get(ex)
+            arr = exch_map.get(ex)
             if arr is None or index >= arr.size:
                 continue
             ex_value = arr[index]
@@ -267,7 +328,7 @@ def _oi_header(
             tokens.append(
                 HeaderToken(
                     f"{EXCHANGE_SHORT.get(ex, ex)} "
-                    f"{fmt_oi(float(ex_value), signed=False)}",
+                    f"{_fmt_oi_unit(float(ex_value), unit, signed=False)}",
                     EXCHANGE_COLORS.get(ex, _MUTED),
                 )
             )
@@ -279,17 +340,38 @@ def _cvd_header(
     bundle: DashboardBundle,
     key: str,
     index: int,
+    first: int | None = None,
+    last: int | None = None,
+    anchor_ts_ms: int | None = None,
 ) -> PanelHeader:
     if key == "spot_cvd":
         title = PANEL_TITLES["spot_cvd"]
-        cvd_value = data.spot_cvd[index]
-        delta_value = data.spot_delta[index]
+        values_arr = data.spot_cvd
+        delta_arr = data.spot_delta
         cvd_color = SPOT_CVD_COLOR
     else:
         title = PANEL_TITLES["fut_cvd"]
-        cvd_value = data.fut_cvd[index]
-        delta_value = data.fut_delta[index]
+        values_arr = data.fut_cvd
+        delta_arr = data.fut_delta
         cvd_color = FUT_CVD_COLOR
+    mode = str(
+        getattr(getattr(bundle, "params", None), "cvd_mode", "window") or "window"
+    ).lower()
+    anchor_index = (
+        index_for_ts(data.times_ms, anchor_ts_ms)
+        if mode in ("window", "visible")
+        else None
+    )
+    offset = 0.0
+    if anchor_index is not None:
+        offset = rebase_at_index(values_arr, delta_arr, anchor_index)
+    elif mode == "visible":
+        lo = int(first) if first is not None else 0
+        hi = int(last) if last is not None else data.n - 1
+        offset = rebase_visible(values_arr, delta_arr, lo, hi)
+    raw_cvd = values_arr[index] if 0 <= index < values_arr.size else np.nan
+    cvd_value = raw_cvd - offset if np.isfinite(raw_cvd) else raw_cvd
+    delta_value = delta_arr[index] if 0 <= index < delta_arr.size else np.nan
     tokens: list[HeaderToken] = []
     if _finite(cvd_value):
         tokens.append(
@@ -304,6 +386,41 @@ def _cvd_header(
         tokens.append(HeaderToken("Спот недоступен", _MUTED))
     else:
         tokens.append(HeaderToken("Δ —", _MUTED))
+    if anchor_index is not None and anchor_ts_ms is not None:
+        tz = int(getattr(getattr(bundle, "params", None), "tz_offset_hours", 0) or 0)
+        tokens.append(
+            HeaderToken(
+                f"Якорь {format_anchor(int(anchor_ts_ms), tz)}",
+                PALETTE["accent"],
+            )
+        )
+    return PanelHeader(title, tuple(tokens))
+
+
+def _basis_header(
+    data: ChartData, bundle: DashboardBundle, index: int
+) -> PanelHeader:
+    title = PANEL_TITLES["basis"]
+    value = (
+        data.premium_basis[index]
+        if 0 <= index < data.premium_basis.size
+        else np.nan
+    )
+    if not data.basis_available or not _finite(value):
+        return _fallback_header(title, "недоступен")
+    val = float(value)
+    tokens: list[HeaderToken] = [
+        HeaderToken(f"Basis {fmt_pct(val, 3)}", _sign_color(val))
+    ]
+    mark = bundle.mark_price if bundle is not None else None
+    index_price = bundle.index_price if bundle is not None else None
+    if _finite(mark) and _finite(index_price) and float(index_price) > 0.0:
+        premium_pct = (float(mark) / float(index_price) - 1.0) * 100.0
+        tokens.append(
+            HeaderToken(
+                f"Mark {fmt_pct(premium_pct, 3)}", _sign_color(premium_pct)
+            )
+        )
     return PanelHeader(title, tuple(tokens))
 
 
@@ -359,6 +476,10 @@ def build_panel_header(
     oi_mode: str = "line",
     oi_show_exchanges: bool = False,
     now_ms: int | None = None,
+    oi_unit: str = "coin",
+    show_regime: bool = False,
+    show_absorption: bool = False,
+    cvd_anchor_ts_ms: int | None = None,
 ) -> PanelHeader:
     """Собирает инлайн-заголовок панели для бара ``index``."""
     n = data.n
@@ -370,11 +491,29 @@ def build_panel_header(
     if hi < lo:
         lo, hi = 0, n - 1
     if key == "price":
-        return _price_header(data, idx)
+        return _price_header(
+            data,
+            idx,
+            show_regime=show_regime,
+            show_absorption=show_absorption,
+        )
     if key == "oi":
-        return _oi_header(data, bundle, idx, lo, hi, oi_mode, oi_show_exchanges)
+        return _oi_header(
+            data,
+            bundle,
+            idx,
+            lo,
+            hi,
+            oi_mode,
+            oi_show_exchanges,
+            oi_unit=oi_unit,
+        )
     if key in ("spot_cvd", "fut_cvd"):
-        return _cvd_header(data, bundle, key, idx)
+        return _cvd_header(
+            data, bundle, key, idx, lo, hi, anchor_ts_ms=cvd_anchor_ts_ms
+        )
     if key == "funding":
         return _funding_header(data, bundle, idx, now_ms)
+    if key == "basis":
+        return _basis_header(data, bundle, idx)
     return _fallback_header(PANEL_TITLES.get(key, key))

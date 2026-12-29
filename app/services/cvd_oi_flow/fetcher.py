@@ -33,6 +33,7 @@ from app.services.market_data.api_utils import (
     EXCHANGE_LABELS,
     MAX_OI_PAGES,
     OKX_OI_LIMIT,
+    OKX_OI_MAX_BARS,
     TIMEFRAMES,
     add_warning,
     now_ms,
@@ -45,6 +46,9 @@ log = logging.getLogger(__name__)
 KLINES_MAX_PAGES_PER_SYNC = 6
 OI_BACKFILL_PAGES_PER_SYNC = 15
 FUNDING_OVERLAP_MIN_MS = 24 * 3600 * 1000
+# Basis/Premium: до 6 страниц по 1000 баров (=5000 баров) за синк.
+PREMIUM_KLINES_MAX_PAGES = 6
+PREMIUM_KLINES_LIMIT = 5000
 
 
 def _enabled_exchanges(params: DashboardParams) -> tuple[str, ...]:
@@ -423,10 +427,11 @@ class DashboardFetcher:
             merged_first = min(prev_first_ts, new_first)
             target = int(plan.get("target", history_start))
             if is_backfill or plan.get("max_pages"):
-                done = merged_first <= target + step_ms
-                if is_backfill and len(coin) < int(plan.get("need", 0)):
-                    # API отдал меньше запрошенного чанка — история исчерпана.
-                    done = True
+                # Готово только если дошли до цели ИЛИ API реально перестал
+                # отдавать старые страницы (exhausted), но не по лимиту страниц.
+                done = merged_first <= target + step_ms or bool(
+                    getattr(result, "exhausted", False)
+                )
                 backfill_arg = (merged_first, bool(done))
             if is_backfill:
                 self._stage(
@@ -635,6 +640,28 @@ class DashboardFetcher:
         tasks["premium"] = lambda: self._service.get_premium_index(
             clean, cancel_check=self._cancel_probe
         )
+        # ---- Premium index klines (Basis / Premium %): инкрементальный хвост ----
+        premium_cached = cached.premium_klines if cached is not None else None
+        if premium_cached is not None and not premium_cached.empty:
+            premium_start = max(
+                history_start, int(premium_cached.index[-1]) - 2 * step_ms
+            )
+        else:
+            premium_start = history_start
+        premium_start = max(
+            premium_start,
+            (now + step_ms) - PREMIUM_KLINES_MAX_PAGES * 1000 * step_ms,
+        )
+        tasks["premium_klines"] = (
+            lambda s=premium_start: self._service.get_premium_index_klines(
+                clean,
+                tf,
+                PREMIUM_KLINES_LIMIT,
+                cancel_check=self._cancel_probe,
+                start_ms=int(s),
+                end_ms=int(now + step_ms),
+            )
+        )
         # ---- OI: план по биржам ----
         oi_plans: dict[str, dict[str, object]] = {}
         for ex in enabled:
@@ -695,24 +722,31 @@ class DashboardFetcher:
                 )
                 continue
             # Bybit / OKX
+            # OKX отдаёт максимум ~OKX_OI_MAX_BARS последних баров на период —
+            # целимся не глубже, чтобы не крутить бесполезные бэкфиллы.
+            ex_target = (
+                max(history_start, now - OKX_OI_MAX_BARS * step_ms)
+                if ex == "okx"
+                else history_start
+            )
             if last_ms is None:
                 need = history_bars + 20
                 oi_plans[f"oi_{ex}"] = {
                     "ex": ex,
                     "mode": "full",
                     "need": need,
-                    "start": history_start,
-                    "target": history_start,
+                    "start": ex_target,
+                    "target": ex_target,
                     "end_ms": None,
                     "max_pages": OI_BACKFILL_PAGES_PER_SYNC,
                 }
                 tasks[f"oi_{ex}"] = (
-                    lambda ex=ex, n=need: self._service.get_oi_history(
+                    lambda ex=ex, n=need, s=ex_target: self._service.get_oi_history(
                         ex,
                         clean,
                         tf,
                         n,
-                        history_start,
+                        int(s),
                         now,
                         okx_inst_id=okx_inst_id,
                         max_pages=OI_BACKFILL_PAGES_PER_SYNC,
@@ -720,14 +754,14 @@ class DashboardFetcher:
                     )
                 )
                 continue
-            tail_start = max(history_start, last_ms - 2 * step_ms)
+            tail_start = max(ex_target, last_ms - 2 * step_ms)
             need_tail = max(5, int(max(0, now - tail_start) // step_ms) + 5)
             oi_plans[f"oi_{ex}"] = {
                 "ex": ex,
                 "mode": "tail",
                 "need": need_tail,
                 "start": tail_start,
-                "target": history_start,
+                "target": ex_target,
                 "end_ms": None,
                 "max_pages": None,
             }
@@ -746,7 +780,7 @@ class DashboardFetcher:
             if (
                 not backfill_done
                 and first_ms is not None
-                and first_ms > history_start + step_ms
+                and first_ms > ex_target + step_ms
             ):
                 limit = BYBIT_OI_LIMIT if ex == "bybit" else OKX_OI_LIMIT
                 pages = OI_BACKFILL_PAGES_PER_SYNC
@@ -756,19 +790,19 @@ class DashboardFetcher:
                     "ex": ex,
                     "mode": "backfill",
                     "need": need_bf,
-                    "start": history_start,
-                    "target": history_start,
+                    "start": ex_target,
+                    "target": ex_target,
                     "end_ms": end_ms,
                     "max_pages": pages,
                 }
                 tasks[f"oi_bf_{ex}"] = (
-                    lambda ex=ex, n=need_bf, e=end_ms, p=pages: (
+                    lambda ex=ex, n=need_bf, e=end_ms, p=pages, s=ex_target: (
                         self._service.get_oi_history(
                             ex,
                             clean,
                             tf,
                             n,
-                            history_start,
+                            int(s),
                             now,
                             okx_inst_id=okx_inst_id,
                             end_ms=int(e),
@@ -909,6 +943,22 @@ class DashboardFetcher:
             premium = cached.premium if cached is not None else None
         if "premium" in errors:
             add_warning(warnings, f"premiumIndex: {errors['premium']}")
+        # ---------- PREMIUM KLINES (BASIS / PREMIUM %) ----------
+        premium_klines = cached.premium_klines if cached is not None else None
+        premium_patch = results.get("premium_klines")
+        if isinstance(premium_patch, pd.DataFrame) and not premium_patch.empty:
+            if store is not None:
+                store.upsert_premium_klines(tf, premium_patch, now_ms=now)
+            premium_klines = self._merge_frame(premium_klines, premium_patch)
+        elif "premium_klines" in errors:
+            add_warning(
+                warnings, f"premiumIndexKlines: {errors['premium_klines']}"
+            )
+        else:
+            add_warning(
+                warnings,
+                "premiumIndexKlines: пустой ответ (Basis недоступен)",
+            )
 
         cache_info: dict[str, object] = {
             "enabled": store is not None,
@@ -935,7 +985,7 @@ class DashboardFetcher:
             fetched_at_ms=now,
             oi_usd_by_exchange=oi_usd_by_exchange,
             live_oi_usd_by_exchange=live_oi_usd_by_exchange,
-            premium_klines=(cached.premium_klines if cached is not None else None),
+            premium_klines=premium_klines,
             anchor_open_ms=int(fut.index[0]),
             cache_info=cache_info,
         )
@@ -964,6 +1014,9 @@ class DashboardFetcher:
             ),
             "premium": lambda: self._service.get_premium_index(
                 clean, cancel_check=self._cancel_probe
+            ),
+            "premium_klines": lambda: self._service.get_premium_index_klines(
+                clean, tf, 5, cancel_check=self._cancel_probe
             ),
         }
         if cached.spot_available and cached.spot_symbol:
@@ -1103,6 +1156,18 @@ class DashboardFetcher:
             premium = cached.premium
         if "premium" in errors:
             add_warning(warnings, f"Live premiumIndex: {errors['premium']}")
+        premium_klines = cached.premium_klines
+        premium_patch = results.get("premium_klines")
+        if isinstance(premium_patch, pd.DataFrame) and not premium_patch.empty:
+            if store is not None:
+                store.upsert_premium_klines(tf, premium_patch, now_ms=now)
+            premium_klines = self._merge_frame(premium_klines, premium_patch)
+        elif "premium_klines" in errors:
+            add_warning(
+                warnings, f"Live premiumIndexKlines: {errors['premium_klines']}"
+            )
+        else:
+            add_warning(warnings, "Live premiumIndexKlines: пустой ответ")
 
         anchor = (
             cached.anchor_open_ms
@@ -1130,7 +1195,7 @@ class DashboardFetcher:
             fetched_at_ms=now,
             oi_usd_by_exchange=oi_usd_by_exchange,
             live_oi_usd_by_exchange=live_oi_usd,
-            premium_klines=cached.premium_klines,
+            premium_klines=premium_klines,
             anchor_open_ms=anchor,
             cache_info=cache_info,
         )

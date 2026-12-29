@@ -28,6 +28,9 @@ from app.services.market_data.api_utils import normalize_snapshots
 log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
+# Версия логики OI-бэкфилла: при смене сбрасываем устаревший backfill_done
+# у вторичных бирж (старая эвристика «короткого чанка» могла залипнуть навсегда).
+OI_BACKFILL_LOGIC_VERSION = "2"
 MAX_BARS_PER_SERIES = 20_000
 MAX_FUNDING_EVENTS = 10_000
 
@@ -320,6 +323,31 @@ class CvdOiStore:
                 (str(SCHEMA_VERSION),),
             )
             conn.commit()
+        self._migrate_oi_backfill_logic(conn)
+
+    def _migrate_oi_backfill_logic(self, conn: sqlite3.Connection) -> None:
+        """Одноразовый сброс залипшего ``backfill_done`` у Bybit/OKX.
+
+        Старая эвристика «короткого чанка» могла навсегда пометить бэкфилл
+        завершённым, не дойдя до ``history_start``. Сбрасываем флаг один раз
+        (по метке версии) и даём fetcher-у корректно перепроверить историю.
+        """
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key='oi_backfill_logic'"
+        ).fetchone()
+        current = str(row[0]) if row is not None else None
+        if current == OI_BACKFILL_LOGIC_VERSION:
+            return
+        conn.execute(
+            "UPDATE sync_meta SET backfill_done=0 "
+            "WHERE kind IN ('oi_bybit', 'oi_okx')"
+        )
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES('oi_backfill_logic', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (OI_BACKFILL_LOGIC_VERSION,),
+        )
+        conn.commit()
 
     def _connect(self) -> sqlite3.Connection:
         conns = _connections_for_thread()

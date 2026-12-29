@@ -34,9 +34,13 @@ class HitResult:
 
 
 def compute_jump_rect(price_rect) -> tuple[float, float, float, float]:
-    """Прямоугольник кнопки «Jump to latest» (x, y, w, h) в правом нижнем углу."""
+    """Прямоугольник кнопки «Jump to latest» (x, y, w, h) в правом нижнем углу.
+
+    Снизу оставлено 10px (вместо 8), чтобы кнопка не перекрывала 5px ленту
+    режима потока рынка (Stage 5B).
+    """
     left = float(price_rect.right()) - JUMP_BUTTON_MARGIN - JUMP_BUTTON_WIDTH
-    top = float(price_rect.bottom()) - JUMP_BUTTON_MARGIN - JUMP_BUTTON_HEIGHT
+    top = float(price_rect.bottom()) - 10.0 - JUMP_BUTTON_HEIGHT
     return left, top, JUMP_BUTTON_WIDTH, JUMP_BUTTON_HEIGHT
 
 

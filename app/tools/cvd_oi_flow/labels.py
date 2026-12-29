@@ -3,24 +3,35 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from app.ui.theme import PALETTE
 
-PANEL_ORDER: tuple[str, ...] = ("price", "oi", "spot_cvd", "fut_cvd", "funding")
+PANEL_ORDER: tuple[str, ...] = (
+    "price",
+    "oi",
+    "spot_cvd",
+    "fut_cvd",
+    "funding",
+    "basis",
+)
 PANEL_TITLES: dict[str, str] = {
     "price": "Price",
     "oi": "OI",
     "spot_cvd": "Spot CVD",
     "fut_cvd": "Futures CVD",
     "funding": "Funding Rate",
+    "basis": "Basis / Premium",
 }
+# Пропорции 5 старых панелей сохранены при скрытом "basis":
+# 0.288/0.9 = 0.32, 0.153/0.9 = 0.17, 0.180/0.9 = 0.20, 0.099/0.9 = 0.11.
 PANEL_WEIGHTS: dict[str, float] = {
-    "price": 0.32,
-    "oi": 0.17,
-    "spot_cvd": 0.20,
-    "fut_cvd": 0.20,
-    "funding": 0.11,
+    "price": 0.288,
+    "oi": 0.153,
+    "spot_cvd": 0.180,
+    "fut_cvd": 0.180,
+    "funding": 0.099,
+    "basis": 0.100,
 }
 MIN_PANEL_HEIGHT = 56.0
 
@@ -39,6 +50,24 @@ SPOT_CVD_COLOR = PALETTE["spot"]
 FUT_CVD_COLOR = PALETTE["fut"]
 FUNDING_POSITIVE = PALETTE["ok"]
 FUNDING_NEGATIVE = PALETTE["err"]
+BASIS_LINE_COLOR = PALETTE["accent"]
+BASIS_POSITIVE = PALETTE["ok"]
+BASIS_NEGATIVE = PALETTE["err"]
+# Цвета строго причинной ленты режима потока рынка (Stage 5B).
+REGIME_COLORS: dict[int, str] = {
+    1: PALETTE["ok"],  # Long Build
+    2: PALETTE["warn"],  # Short Build
+    3: "#2DD4BF",  # Short Cover (soft teal/cyan)
+    4: PALETTE["err"],  # Long Flush
+}
+REGIME_LABELS: dict[int, str] = {
+    1: "Long Build",
+    2: "Short Build",
+    3: "Short Cover",
+    4: "Long Flush",
+}
+ABSORPTION_SELL_COLOR = PALETTE["ok"]
+ABSORPTION_BUY_COLOR = PALETTE["err"]
 
 
 def _finite(value: float | None) -> bool:
@@ -139,7 +168,7 @@ def fmt_countdown(ms: int) -> str:
 
 
 def format_time(ts_ms: int, tz_offset_hours: int, span_ms: int) -> str:
-    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc) + timedelta(
+    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC) + timedelta(
         hours=tz_offset_hours
     )
     if span_ms > 24 * 3600 * 1000:
@@ -147,13 +176,21 @@ def format_time(ts_ms: int, tz_offset_hours: int, span_ms: int) -> str:
     return dt.strftime("%H:%M")
 
 
+def format_anchor(ts_ms: int, tz_offset_hours: int) -> str:
+    """Компактная метка якоря CVD: DD.MM HH:MM."""
+    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC) + timedelta(
+        hours=tz_offset_hours
+    )
+    return dt.strftime("%d.%m %H:%M")
+
+
 def format_datetime(ts_ms: int, tz_offset_hours: int) -> str:
-    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc) + timedelta(
+    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC) + timedelta(
         hours=tz_offset_hours
     )
     return dt.strftime("%d.%m.%Y %H:%M")
 
 
 def format_utc_time(ts_ms: int) -> str:
-    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
+    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC)
     return dt.strftime("%H:%M UTC")

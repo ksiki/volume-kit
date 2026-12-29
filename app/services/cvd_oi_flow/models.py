@@ -24,7 +24,7 @@ class DashboardParams:
 
     timeframe: str = "1h"
     visible_bars: int = 200
-    cvd_mode: str = "window"  # window | utc
+    cvd_mode: str = "window"  # window | visible | utc | week
     use_bybit: bool = True
     use_okx: bool = True
     tz_offset_hours: int = 0
@@ -149,9 +149,17 @@ class DashboardBundle:
     oi_usd_total: np.ndarray = field(
         default_factory=lambda: np.empty(0, dtype=np.float64)
     )
+    oi_delta_usd: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.float64)
+    )
     oi_by_exchange: dict[str, np.ndarray] = field(default_factory=dict)
     oi_usd_by_exchange: dict[str, np.ndarray] = field(default_factory=dict)
     oi_usd_active_exchanges: list[str] = field(default_factory=list)
+    oi_coverage_count: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.uint8)
+    )
+    oi_partial_before_ms: int | None = None
+    oi_exchange_from_ms: dict[str, int] = field(default_factory=dict)
     funding_times_ms: np.ndarray = field(
         default_factory=lambda: np.empty(0, dtype=np.int64)
     )
@@ -160,6 +168,7 @@ class DashboardBundle:
     )
     anchor_open_ms: int | None = None
     premium_basis_pct: np.ndarray | None = None
+    basis_available: bool = False
 
     def __len__(self) -> int:
         if self.bar_count:

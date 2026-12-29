@@ -227,7 +227,13 @@ class FakeService:
             if usd.notna().sum() == 0:
                 usd = None
         return OIHistoryResult(
-            series=window, available=not window.empty, usd_series=usd
+            series=window,
+            available=not window.empty,
+            usd_series=usd,
+            exhausted=bool(
+                not window.empty
+                and int(window.index[0]) == int(source.index[0])
+            ),
         )
 
     def get_oi_latest_full(
@@ -397,12 +403,120 @@ def _ref_cvd(delta: pd.Series, mode: str) -> tuple[pd.Series, pd.Series]:
     return values.cumsum().astype(float), pd.Series(False, index=values.index, dtype=bool)
 
 
+def _ref_aggregate(
+    rows_vals: list[dict[str, float | None]],
+    master_ts: np.ndarray,
+    exchange_order: tuple[str, ...] = ("binance", "bybit", "okx"),
+) -> dict[str, object]:
+    """Эталонная цикловая OI-агрегация Stage 5A (pairwise delta + chain)."""
+    n = len(rows_vals)
+    keys = [
+        ex
+        for ex in exchange_order
+        if any(v.get(ex) is not None for v in rows_vals)
+    ]
+    for vals in rows_vals:
+        for ex in vals:
+            if ex not in keys:
+                keys.append(ex)
+    series = {
+        ex: np.array(
+            [np.nan if v.get(ex) is None else float(v[ex]) for v in rows_vals],
+            dtype=float,
+        )
+        for ex in keys
+    }
+    binance = series.get("binance")
+    mask = (
+        np.isfinite(binance) if binance is not None else np.zeros(n, dtype=bool)
+    )
+    coverage = np.zeros(n, dtype=np.uint8)
+    for arr in series.values():
+        coverage += np.isfinite(arr).astype(np.uint8)
+    raw_sum = np.full(n, np.nan, dtype=float)
+    for i in range(n):
+        if mask[i]:
+            raw_sum[i] = sum(
+                float(series[ex][i])
+                for ex in keys
+                if np.isfinite(series[ex][i])
+            )
+    delta = np.full(n, np.nan, dtype=float)
+    for i in range(1, n):
+        if not mask[i]:
+            continue
+        acc = 0.0
+        ok = False
+        for ex in keys:
+            arr = series[ex]
+            if np.isfinite(arr[i]) and np.isfinite(arr[i - 1]):
+                acc += float(arr[i] - arr[i - 1])
+                ok = True
+        if ok:
+            delta[i] = acc
+    total = np.full(n, np.nan, dtype=float)
+    valid = np.isfinite(raw_sum) & mask
+    i = 0
+    while i < n:
+        if not valid[i]:
+            i += 1
+            continue
+        start = i
+        while i < n and valid[i]:
+            i += 1
+        end = i - 1
+        max_cov = max(int(coverage[j]) for j in range(start, end + 1))
+        anchor = max(
+            j for j in range(start, end + 1) if int(coverage[j]) == max_cov
+        )
+        total[anchor] = raw_sum[anchor]
+        for j in range(anchor - 1, start - 1, -1):
+            if np.isfinite(delta[j + 1]) and np.isfinite(total[j + 1]):
+                total[j] = total[j + 1] - delta[j + 1]
+            else:
+                total[j] = raw_sum[j]
+        for j in range(anchor + 1, end + 1):
+            if np.isfinite(delta[j]) and np.isfinite(total[j - 1]):
+                total[j] = total[j - 1] + delta[j]
+            else:
+                total[j] = raw_sum[j]
+    active = [ex for ex in keys if np.isfinite(series[ex]).any()]
+    exchange_from_ms: dict[str, int] = {}
+    for ex in active:
+        for j in range(n):
+            if np.isfinite(series[ex][j]):
+                exchange_from_ms[ex] = int(master_ts[j])
+                break
+    expected = len(active)
+    partial_before: int | None = None
+    if expected > 1 and n > 0:
+        full = [
+            int(coverage[j]) == expected and np.isfinite(total[j])
+            for j in range(n)
+        ]
+        k = n - 1
+        while k >= 0 and full[k]:
+            k -= 1
+        first_full = k + 1
+        if 0 < first_full < n and any(
+            int(coverage[j]) < expected for j in range(first_full)
+        ):
+            partial_before = int(master_ts[first_full])
+    return {
+        "total": total,
+        "delta": delta,
+        "coverage": coverage,
+        "partial_before": partial_before,
+        "exchange_from": exchange_from_ms,
+    }
+
+
 def reference_engine(
     raw: DashboardRaw,
     params: DashboardParams,
     now_ms_value: int | None = None,
 ) -> dict[str, object]:
-    """Эталонная цикловая реализация (как старый engine, но без truthiness-бага 0.0)."""
+    """Эталонная цикловая реализация движка (включая OI-агрегацию Stage 5A)."""
     now = int(raw.fetched_at_ms if now_ms_value is None else now_ms_value)
     step = int(raw.step_ms)
     fut = raw.fut_klines[~raw.fut_klines.index.duplicated(keep="last")].sort_index()
@@ -443,7 +557,8 @@ def reference_engine(
         ex: normalize_snapshots(s, step) for ex, s in raw.oi_usd_by_exchange.items()
     }
     rows = []
-    prev_total: float | None = None
+    coin_vals_list: list[dict[str, float | None]] = []
+    usd_vals_list: list[dict[str, float | None]] = []
     for ts in master_index:
         idx = int(ts)
         row = master_aligned.loc[ts]
@@ -482,20 +597,8 @@ def reference_engine(
                 if live_value is not None:
                     value = _ref_float(live_value)
             usd_vals[ex] = value
-        binance_v = coin_vals.get("binance")
-        if binance_v is None:
-            oi_total = None
-            oi_usd_total = None
-        else:
-            coin_sum = [v for v in coin_vals.values() if v is not None]
-            oi_total = float(sum(coin_sum)) if coin_sum else None
-            usd_sum = [v for v in usd_vals.values() if v is not None]
-            oi_usd_total = float(sum(usd_sum)) if usd_sum else None
-        if oi_total is None or prev_total is None:
-            oi_delta = None
-        else:
-            oi_delta = oi_total - prev_total
-        prev_total = oi_total
+        coin_vals_list.append(coin_vals)
+        usd_vals_list.append(usd_vals)
         is_live = live_open is not None and idx == int(live_open)
         rows.append(
             {
@@ -514,14 +617,25 @@ def reference_engine(
                 "spot_cvd_usd": _ref_float(spot_cvd.get(ts)),
                 "fut_cvd_break_before": bool(fut_break.get(ts, False)),
                 "spot_cvd_break_before": bool(spot_break.get(ts, False)),
-                "oi_total": oi_total,
-                "oi_usd_total": oi_usd_total,
-                "oi_delta": oi_delta,
                 "oi_by_exchange": coin_vals,
                 "is_live": is_live,
             }
         )
-    return {"bars": rows, "anchor_open_ms": int(fut.index[0])}
+    master_ts = master_index.to_numpy(dtype=np.int64)
+    oi_ref = _ref_aggregate(coin_vals_list, master_ts)
+    usd_ref = _ref_aggregate(usd_vals_list, master_ts)
+    for i, row in enumerate(rows):
+        row["oi_total"] = oi_ref["total"][i]
+        row["oi_delta"] = oi_ref["delta"][i]
+        row["oi_usd_total"] = usd_ref["total"][i]
+        row["oi_delta_usd"] = usd_ref["delta"][i]
+    return {
+        "bars": rows,
+        "anchor_open_ms": int(fut.index[0]),
+        "oi_coverage_count": oi_ref["coverage"],
+        "oi_partial_before_ms": oi_ref["partial_before"],
+        "oi_exchange_from_ms": oi_ref["exchange_from"],
+    }
 
 
 # -------------------- 1-5: рыночный слой --------------------
@@ -1224,7 +1338,10 @@ def test_incremental_sync_tail_and_left_backfill(monkeypatch, tmp_path):
     store.close_thread_connection()
 
 
-def test_okx_backfill_bounded_and_resume(monkeypatch, tmp_path):
+def test_okx_backfill_target_clamped_to_retention(monkeypatch, tmp_path):
+    """OKX отдаёт ~1440 баров: цель бэкфилла клампится, один чанк и done=True."""
+    from app.services.market_data.api_utils import OKX_OI_MAX_BARS
+
     step = STEP
     params = DashboardParams(
         timeframe="1h", history_bars=4000, visible_bars=100, use_bybit=False
@@ -1250,11 +1367,15 @@ def test_okx_backfill_bounded_and_resume(monkeypatch, tmp_path):
     assert len(bf_calls) == 1
     assert bf_calls[0]["max_pages"] == 15
     assert bf_calls[0]["end_ms"] == int(recent.index[0]) - 1
+    history_start = _floor(NOW - 4000 * step, step)
+    expected_target = max(history_start, NOW - OKX_OI_MAX_BARS * step)
+    assert bf_calls[0]["desired_start"] == expected_target
     first_after_1 = int(raw1.oi_by_exchange["okx"].index[0])
     assert first_after_1 == int(okx_series.index[-1550])
     meta1 = store.get_sync_meta("1h", "oi_okx")
-    assert meta1 is not None and meta1.backfill_done is False
+    assert meta1 is not None and meta1.backfill_done is True
 
+    # Повторный синк уже не запускает бэкфилл OKX.
     service2 = FakeService(fut=fut, oi={"okx": okx_series})
     fetcher2 = _make_fetcher(service2, tmp_path, monkeypatch)
     raw2 = fetcher2.fetch_full("BTCUSDT", params)
@@ -1264,27 +1385,59 @@ def test_okx_backfill_bounded_and_resume(monkeypatch, tmp_path):
         for c in service2.calls_of("get_oi_history")
         if c["exchange"] == "okx" and c["end_ms"] is not None
     ]
-    assert len(bf_calls2) == 1
-    assert bf_calls2[0]["end_ms"] == first_after_1 - 1
-    first_after_2 = int(raw2.oi_by_exchange["okx"].index[0])
-    assert first_after_2 == int(okx_series.index[450])
-    meta2 = store.get_sync_meta("1h", "oi_okx")
-    assert meta2 is not None and meta2.backfill_done is False
+    assert bf_calls2 == []
+    assert int(raw2.oi_by_exchange["okx"].index[0]) == first_after_1
+    store.close_thread_connection()
 
-    service3 = FakeService(fut=fut, oi={"okx": okx_series})
-    fetcher3 = _make_fetcher(service3, tmp_path, monkeypatch)
-    raw3 = fetcher3.fetch_full("BTCUSDT", params)
-    fetcher3.close()
-    bf_calls3 = [
+
+def test_bybit_backfill_bounded_and_resume(monkeypatch, tmp_path):
+    """Bybit (200×15=3000 точек/синк) догружает левый край за 2 синка."""
+    step = STEP
+    params = DashboardParams(
+        timeframe="1h", history_bars=4000, visible_bars=100, use_okx=False
+    )
+    fut = make_market_frame(4000)
+    bybit_series = oi_series(
+        np.arange(7000, dtype=float) + 20_000.0,
+        start_open_ms=LIVE_OPEN - 6999 * step,
+    )
+    store = CvdOiStore("BTCUSDT", cache_dir=tmp_path)
+    recent = bybit_series.tail(50)
+    store.upsert_oi("1h", "bybit", recent, None, step_ms=step, now_ms=NOW)
+
+    service = FakeService(fut=fut, oi={"bybit": bybit_series})
+    fetcher = _make_fetcher(service, tmp_path, monkeypatch)
+    raw1 = fetcher.fetch_full("BTCUSDT", params)
+    fetcher.close()
+    bf1 = [
         c
-        for c in service3.calls_of("get_oi_history")
-        if c["exchange"] == "okx" and c["end_ms"] is not None
+        for c in service.calls_of("get_oi_history")
+        if c["exchange"] == "bybit" and c["end_ms"] is not None
     ]
-    assert len(bf_calls3) == 1
-    assert bf_calls3[0]["end_ms"] == first_after_2 - 1
-    assert int(raw3.oi_by_exchange["okx"].index[0]) == int(okx_series.index[0])
-    meta3 = store.get_sync_meta("1h", "oi_okx")
-    assert meta3 is not None and meta3.backfill_done is True
+    assert len(bf1) == 1
+    assert bf1[0]["max_pages"] == 15
+    assert bf1[0]["end_ms"] == int(recent.index[0]) - 1
+    first_after_1 = int(raw1.oi_by_exchange["bybit"].index[0])
+    assert first_after_1 == int(bybit_series.index[3950])
+    meta1 = store.get_sync_meta("1h", "oi_bybit")
+    assert meta1 is not None and meta1.backfill_done is False
+
+    service2 = FakeService(fut=fut, oi={"bybit": bybit_series})
+    fetcher2 = _make_fetcher(service2, tmp_path, monkeypatch)
+    raw2 = fetcher2.fetch_full("BTCUSDT", params)
+    fetcher2.close()
+    bf2 = [
+        c
+        for c in service2.calls_of("get_oi_history")
+        if c["exchange"] == "bybit" and c["end_ms"] is not None
+    ]
+    assert len(bf2) == 1
+    assert bf2[0]["end_ms"] == first_after_1 - 1
+    assert int(raw2.oi_by_exchange["bybit"].index[0]) == int(
+        bybit_series.index[950]
+    )
+    meta2 = store.get_sync_meta("1h", "oi_bybit")
+    assert meta2 is not None and meta2.backfill_done is True
     store.close_thread_connection()
 
 
@@ -1519,6 +1672,7 @@ def _assert_bundle_matches_reference(
         ("oi_total", "oi_total"),
         ("oi_usd_total", "oi_usd_total"),
         ("oi_delta", "oi_delta"),
+        ("oi_delta_usd", "oi_delta_usd"),
     ):
         np.testing.assert_allclose(
             getattr(bundle, arr_name),
@@ -1527,6 +1681,11 @@ def _assert_bundle_matches_reference(
             atol=1e-9,
             equal_nan=True,
         )
+    np.testing.assert_array_equal(
+        bundle.oi_coverage_count, ref["oi_coverage_count"]
+    )
+    assert bundle.oi_partial_before_ms == ref["oi_partial_before_ms"]
+    assert bundle.oi_exchange_from_ms == ref["oi_exchange_from_ms"]
     assert list(bundle.fut_cvd_breaks) == [
         row["fut_cvd_break_before"] for row in rows
     ]
@@ -1662,9 +1821,12 @@ def test_bundle_arrays_funding_lookup_and_compat():
         "oi_total",
         "oi_delta",
         "oi_usd_total",
+        "oi_delta_usd",
+        "oi_coverage_count",
     ):
         arr = getattr(bundle, arr_name)
         assert isinstance(arr, np.ndarray) and arr.shape == (n,), arr_name
+    assert bundle.oi_coverage_count.dtype == np.uint8
     assert set(bundle.oi_by_exchange) == {"binance", "bybit", "okx"}
     assert all(arr.shape == (n,) for arr in bundle.oi_by_exchange.values())
     assert set(bundle.oi_usd_by_exchange) == {"binance", "okx"}
@@ -1674,14 +1836,39 @@ def test_bundle_arrays_funding_lookup_and_compat():
     assert bundle.live_funding_rate_pct == pytest.approx(0.01)
     assert bundle.last_price == pytest.approx(bundle.bars[-1].close)
 
-    # oi_delta: первый NaN, дальше разности (и NaN на дыре Binance)
+    # oi_delta: первый NaN, дальше pairwise-сумма по биржам, конечным на обоих барах
     assert np.isnan(bundle.oi_delta[0])
-    finite_mask = np.isfinite(bundle.oi_total)
+    mask = np.isfinite(bundle.oi_total)
     expected_delta = np.full(n, np.nan)
     for i in range(1, n):
-        if finite_mask[i] and finite_mask[i - 1]:
-            expected_delta[i] = bundle.oi_total[i] - bundle.oi_total[i - 1]
+        if not mask[i]:
+            continue
+        acc = 0.0
+        ok = False
+        for arr in bundle.oi_by_exchange.values():
+            if np.isfinite(arr[i]) and np.isfinite(arr[i - 1]):
+                acc += float(arr[i] - arr[i - 1])
+                ok = True
+        if ok:
+            expected_delta[i] = acc
     np.testing.assert_allclose(bundle.oi_delta, expected_delta, equal_nan=True)
+    # USD-агрегат нативный: только binance+okx (bybit в USD-рядах нет).
+    usd_mask = np.isfinite(bundle.oi_usd_total)
+    expected_usd_delta = np.full(n, np.nan)
+    for i in range(1, n):
+        if not usd_mask[i]:
+            continue
+        acc = 0.0
+        ok = False
+        for arr in bundle.oi_usd_by_exchange.values():
+            if np.isfinite(arr[i]) and np.isfinite(arr[i - 1]):
+                acc += float(arr[i] - arr[i - 1])
+                ok = True
+        if ok:
+            expected_usd_delta[i] = acc
+    np.testing.assert_allclose(
+        bundle.oi_delta_usd, expected_usd_delta, equal_nan=True
+    )
     # bybit не имеет USD -> не входит в oi_usd_active_exchanges
     assert "bybit" not in bundle.oi_usd_by_exchange
 

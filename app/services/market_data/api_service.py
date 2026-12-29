@@ -352,6 +352,7 @@ class MarketDataService:
             from app.services.market_data.api_utils import timeframe_config
 
             usd_series: pd.Series | None = None
+            exhausted = False
             if ex == "binance":
                 series, usd_series = self._client.get_binance_oi_history(
                     symbol,
@@ -363,7 +364,7 @@ class MarketDataService:
                     return_usd=True,
                 )
             elif ex == "bybit":
-                series = self._client.get_bybit_oi_history(
+                bybit_result = self._client.get_bybit_oi_history_result(
                     symbol,
                     str(timeframe_config(interval)["bybit"]),
                     need_points,
@@ -372,6 +373,8 @@ class MarketDataService:
                     max_pages=max_pages,
                     cancel_check=cancel_check,
                 )
+                series = bybit_result.series
+                exhausted = bool(bybit_result.exhausted)
             else:
                 inst_id = okx_inst_id or to_okx_swap_inst_id(symbol)
                 if inst_id is None:
@@ -380,7 +383,7 @@ class MarketDataService:
                         available=False,
                         error="OKX не поддерживает тикер",
                     )
-                series, usd_series = self._client.get_okx_oi_history(
+                okx_result = self._client.get_okx_oi_history_result(
                     inst_id,
                     str(timeframe_config(interval)["okx"]),
                     need_points,
@@ -390,6 +393,9 @@ class MarketDataService:
                     cancel_check=cancel_check,
                     return_usd=True,
                 )
+                series = okx_result.series
+                usd_series = okx_result.usd_series
+                exhausted = bool(okx_result.exhausted)
             available = isinstance(series, pd.Series) and not series.empty
             limited_before = (
                 now_ms_value - BINANCE_OI_MAX_AGE_MS if ex == "binance" else None
@@ -403,6 +409,7 @@ class MarketDataService:
                 available=available,
                 limited_before_ms=limited_before,
                 usd_series=usd_series if isinstance(usd_series, pd.Series) else None,
+                exhausted=exhausted,
             )
 
         return self._cache.get_or_compute(

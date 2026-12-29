@@ -70,20 +70,28 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "CVD_CVD_MODE": "window",
     "CVD_PRICE_MODE": "candles",
     "CVD_OI_MODE": "line",
+    "CVD_OI_UNIT": "coin",
     "CVD_OI_SHOW_EXCHANGES": False,
+    "CVD_SHOW_BAR_DELTA": True,
     "CVD_SHOW_PRICE": True,
     "CVD_SHOW_OI": True,
     "CVD_SHOW_SPOT_CVD": True,
     "CVD_SHOW_FUT_CVD": True,
     "CVD_SHOW_FUNDING": True,
+    "CVD_SHOW_BASIS": False,
+    "CVD_SHOW_REGIME": False,
+    "CVD_SHOW_ABSORPTION": False,
     "CVD_LIVE_ENABLED": True,
-    # Веса высот панелей CVD & OI Flow (нормализованная сумма = 1.0)
+    # Веса высот панелей CVD & OI Flow (нормализованная сумма = 1.0).
+    # Пропорции 5 старых панелей при скрытом "basis" сохранены точно:
+    # 0.288/0.9 = 0.32, 0.153/0.9 = 0.17, 0.180/0.9 = 0.20, 0.099/0.9 = 0.11.
     "CVD_PANEL_WEIGHTS": {
-        "price": 0.32,
-        "oi": 0.17,
-        "spot_cvd": 0.20,
-        "fut_cvd": 0.20,
-        "funding": 0.11,
+        "price": 0.288,
+        "oi": 0.153,
+        "spot_cvd": 0.180,
+        "fut_cvd": 0.180,
+        "funding": 0.099,
+        "basis": 0.100,
     },
     # Веб-инструменты Coinglass: дополнительные query-параметры ссылки
     "LIQ_HEATMAP_QUERY": "",
@@ -174,13 +182,20 @@ _PANEL_WEIGHT_KEYS: tuple[str, ...] = (
     "spot_cvd",
     "fut_cvd",
     "funding",
+    "basis",
 )
 _PANEL_WEIGHT_MIN = 0.05
 _PANEL_WEIGHT_MAX = 0.60
 
 
 def _parse_panel_weights(raw: Any) -> dict[str, float]:
-    """Нормализует CVD_PANEL_WEIGHTS: clamp [0.05, 0.60] и сумма строго 1.0."""
+    """Нормализует CVD_PANEL_WEIGHTS: clamp [0.05, 0.60] и сумма строго 1.0.
+
+    Обратная совместимость: легаси-словарь из 5 ключей без ``basis``
+    получает дефолтный вес ``basis`` (0.100), после чего вся шестёрка
+    нормализуется к 1.0 — относительные пропорции 5 видимых панелей
+    сохраняются с точностью до масштаба (идентичны при скрытой панели).
+    """
     defaults: dict[str, float] = DEFAULT_CONFIG["CVD_PANEL_WEIGHTS"]
     values: dict[str, float] = {}
     for key in _PANEL_WEIGHT_KEYS:
@@ -267,14 +282,19 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
     if cvd_timeframe not in ("5m", "15m", "1h", "4h"):
         raise ValueError("CVD_DEFAULT_TIMEFRAME должен быть одним из: 5m, 15m, 1h, 4h")
     cvd_mode = str(merged["CVD_CVD_MODE"]).strip().lower()
-    if cvd_mode not in ("window", "utc"):
-        raise ValueError("CVD_CVD_MODE должен быть 'window' или 'utc'")
+    if cvd_mode not in ("window", "visible", "utc", "week"):
+        raise ValueError(
+            "CVD_CVD_MODE должен быть одним из: window, visible, utc, week"
+        )
     cvd_price_mode = str(merged["CVD_PRICE_MODE"]).strip().lower()
     if cvd_price_mode not in ("candles", "line"):
         raise ValueError("CVD_PRICE_MODE должен быть 'candles' или 'line'")
     cvd_oi_mode = str(merged["CVD_OI_MODE"]).strip().lower()
-    if cvd_oi_mode not in ("line", "delta"):
-        raise ValueError("CVD_OI_MODE должен быть 'line' или 'delta'")
+    if cvd_oi_mode not in ("line", "delta", "line_delta"):
+        raise ValueError("CVD_OI_MODE должен быть одним из: line, delta, line_delta")
+    cvd_oi_unit = str(merged["CVD_OI_UNIT"]).strip().lower()
+    if cvd_oi_unit not in ("coin", "usd"):
+        raise ValueError("CVD_OI_UNIT должен быть 'coin' или 'usd'")
 
     return {
         "SYMBOL": symbol,
@@ -309,12 +329,17 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
         "CVD_CVD_MODE": cvd_mode,
         "CVD_PRICE_MODE": cvd_price_mode,
         "CVD_OI_MODE": cvd_oi_mode,
+        "CVD_OI_UNIT": cvd_oi_unit,
         "CVD_OI_SHOW_EXCHANGES": bool(merged["CVD_OI_SHOW_EXCHANGES"]),
+        "CVD_SHOW_BAR_DELTA": bool(merged["CVD_SHOW_BAR_DELTA"]),
         "CVD_SHOW_PRICE": bool(merged["CVD_SHOW_PRICE"]),
         "CVD_SHOW_OI": bool(merged["CVD_SHOW_OI"]),
         "CVD_SHOW_SPOT_CVD": bool(merged["CVD_SHOW_SPOT_CVD"]),
         "CVD_SHOW_FUT_CVD": bool(merged["CVD_SHOW_FUT_CVD"]),
         "CVD_SHOW_FUNDING": bool(merged["CVD_SHOW_FUNDING"]),
+        "CVD_SHOW_BASIS": bool(merged["CVD_SHOW_BASIS"]),
+        "CVD_SHOW_REGIME": bool(merged["CVD_SHOW_REGIME"]),
+        "CVD_SHOW_ABSORPTION": bool(merged["CVD_SHOW_ABSORPTION"]),
         "CVD_LIVE_ENABLED": bool(merged["CVD_LIVE_ENABLED"]),
         "CVD_PANEL_WEIGHTS": _parse_panel_weights(merged.get("CVD_PANEL_WEIGHTS")),
         "LIQ_HEATMAP_QUERY": _normalize_query(merged["LIQ_HEATMAP_QUERY"]),
@@ -360,11 +385,16 @@ class AppSettings:
     cvd_price_mode: str
     cvd_oi_mode: str
     cvd_oi_show_exchanges: bool
+    cvd_oi_unit: str
+    cvd_show_bar_delta: bool
     cvd_show_price: bool
     cvd_show_oi: bool
     cvd_show_spot_cvd: bool
     cvd_show_fut_cvd: bool
     cvd_show_funding: bool
+    cvd_show_basis: bool
+    cvd_show_regime: bool
+    cvd_show_absorption: bool
     cvd_live_enabled: bool
     cvd_panel_weights: dict[str, float]
     raw: dict[str, Any]
@@ -412,11 +442,16 @@ class AppSettings:
             cvd_price_mode=str(merged["CVD_PRICE_MODE"]).strip().lower(),
             cvd_oi_mode=str(merged["CVD_OI_MODE"]).strip().lower(),
             cvd_oi_show_exchanges=bool(merged["CVD_OI_SHOW_EXCHANGES"]),
+            cvd_oi_unit=str(merged["CVD_OI_UNIT"]).strip().lower(),
+            cvd_show_bar_delta=bool(merged["CVD_SHOW_BAR_DELTA"]),
             cvd_show_price=bool(merged["CVD_SHOW_PRICE"]),
             cvd_show_oi=bool(merged["CVD_SHOW_OI"]),
             cvd_show_spot_cvd=bool(merged["CVD_SHOW_SPOT_CVD"]),
             cvd_show_fut_cvd=bool(merged["CVD_SHOW_FUT_CVD"]),
             cvd_show_funding=bool(merged["CVD_SHOW_FUNDING"]),
+            cvd_show_basis=bool(merged["CVD_SHOW_BASIS"]),
+            cvd_show_regime=bool(merged["CVD_SHOW_REGIME"]),
+            cvd_show_absorption=bool(merged["CVD_SHOW_ABSORPTION"]),
             cvd_live_enabled=bool(merged["CVD_LIVE_ENABLED"]),
             cvd_panel_weights=_parse_panel_weights(
                 merged.get("CVD_PANEL_WEIGHTS")
