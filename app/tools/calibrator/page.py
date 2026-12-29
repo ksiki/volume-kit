@@ -27,24 +27,26 @@ from app.ui.widgets import ExchangeDot, TfBadge, copy_to_clipboard, repolish
 ColumnSpec = tuple[str, int, str, str | None, str | None]
 
 SPOT_COLUMNS: tuple[ColumnSpec, ...] = (
-    ("ТФ / ГЛУБИНА", 17, "tf", None, None),
-    ("МАСШТАБ", 21, "pill", "amber", "scale"),
-    ("MAXVOLUME (1%)", 21, "pill", "green", "vol_1"),
-    ("MAXVOLUME (3%)", 21, "pill", "blue", "vol_3"),
-    ("MAXDELTA (1%)", 20, "pill", "violet", "delta_1"),
+    ("ТФ / ГЛУБИНА", 16, "tf", None, None),
+    # Широкий stretch: под пилюлей живёт meta «Шаг $70 • ATR 1063.12 • tick 0.01»
+    # (шаг, ATR и tick показываются только мелким шрифтом, без отдельных колонок).
+    ("МАСШТАБ (тики)", 32, "pill", "amber", "scale"),
+    ("MAXVOLUME (1%)", 18, "pill", "green", "vol_1"),
+    ("MAXVOLUME (3%)", 18, "pill", "blue", "vol_3"),
+    ("MAXDELTA (1%)", 16, "pill", "violet", "delta_1"),
 )
 
 FUTURES_COLUMNS: tuple[ColumnSpec, ...] = (
-    ("ТФ / ГЛУБИНА", 20, "tf", None, None),
-    ("МАСШТАБ", 22, "pill", "amber", "scale"),
-    ("ШАГ ЦЕНЫ", 17, "value", None, "step_str"),
-    ("ATR", 17, "value", None, "atr_str"),
-    ("MAXVOLUME (3%)", 24, "pill", "blue", "vol_3"),
+    ("ТФ / ГЛУБИНА", 16, "tf", None, None),
+    ("МАСШТАБ (тики)", 42, "pill", "amber", "scale"),
+    ("MAXVOLUME (3%)", 42, "pill", "blue", "vol_3"),
 )
 
 ROW_MARGINS = (20, 12, 20, 12)
 HEADER_MARGINS = (20, 8, 20, 8)
 COLUMN_SPACING = 14
+# Запас по горизонтали, чтобы текст не упирался в границу колонки.
+COLUMN_TEXT_PADDING = 6
 
 _COPY_FEEDBACK_MS = 1000
 
@@ -148,6 +150,7 @@ class CalibRow(QFrame):
         self._timeframe = str(row_spec.get("timeframe", ""))
         self._days = int(row_spec.get("days", 0) or 0)
         self._half_life = int(row_spec.get("half_life_days", 0) or 0)
+        self._atr_days = int(row_spec.get("atr_days", 0) or 0)
 
         self._pill_keys: list[str] = []
         self._pills: list[CopyPill] = []
@@ -239,14 +242,22 @@ class CalibRow(QFrame):
 
     # ==================== СОСТОЯНИЯ СТРОКИ ====================
 
+    def _depth_text(self) -> str:
+        """Глубина анализа объёмов, half-life и окно ATR (они различаются)."""
+        parts = [f"{self._days}д", f"HL {self._half_life}д"]
+        if self._atr_days > 0:
+            parts.append(f"ATR {self._atr_days}д")
+        return " • ".join(parts)
+
     def set_placeholder(self) -> None:
         """Пустое состояние: аккуратные прочерки без нулей."""
         self._show_cells()
-        self._depth_lbl.setText(f"{self._days}д • HL {self._half_life}д")
+        self._depth_lbl.setText(self._depth_text())
         self._depth_lbl.setToolTip("")
         for pill, meta in zip(self._pills, self._metas):
             pill.set_placeholder()
             meta.setText("—")
+            meta.setToolTip("")
         for value in self._values:
             value.setText("—")
 
@@ -259,7 +270,8 @@ class CalibRow(QFrame):
         self._show_cells()
         self._days = int(data.get("days", self._days) or self._days)
         self._half_life = int(data.get("half_life_days", self._half_life) or self._half_life)
-        self._depth_lbl.setText(f"{self._days}д • HL {self._half_life}д")
+        self._atr_days = int(data.get("atr_days", self._atr_days) or self._atr_days)
+        self._depth_lbl.setText(self._depth_text())
 
         missing_days = int(data.get("missing_days", 0) or 0)
         if missing_days > 0:
@@ -275,6 +287,7 @@ class CalibRow(QFrame):
             if not isinstance(payload, dict) or not payload.get("value"):
                 self._pills[index].set_placeholder()
                 self._metas[index].setText("—")
+                self._metas[index].setToolTip("")
                 continue
 
             self._pills[index].set_value(str(payload["value"]))
@@ -283,6 +296,8 @@ class CalibRow(QFrame):
                 parts = [str(payload[name]) for name in ("usd", "pos") if payload.get(name)]
                 meta_text = " • ".join(parts)
             self._metas[index].setText(meta_text or "—")
+            # Подстраховка на случай очень узкого окна: полный текст всегда в тултипе.
+            self._metas[index].setToolTip(meta_text)
 
         for index, key in enumerate(self._value_keys):
             value = data.get(key)
@@ -316,6 +331,37 @@ class CalibRow(QFrame):
             cell.show()
         if self._error_lbl is not None:
             self._error_lbl.hide()
+
+    def column_width_requirements(self) -> list[tuple[int, int]]:
+        """(soft, hard) ширины колонок по фактическому тексту строки.
+
+        ``soft`` — чтобы текст помещался целиком; ``hard`` — то, что обязано
+        помещаться без обрезки: текст ячейки ТФ, сама пилюля и meta колонки
+        ``scale`` («Шаг $70 • ATR 1063.12 • tick 0.01»).
+        """
+        pills = iter(self._pills)
+        metas = iter(self._metas)
+        values = iter(self._values)
+        result: list[tuple[int, int]] = []
+        for _label, _stretch, kind, _variant, key in self._columns:
+            if kind == "tf":
+                width = self._depth_lbl.fontMetrics().horizontalAdvance(
+                    self._depth_lbl.text()
+                )
+                result.append((width, width))
+            elif kind == "pill":
+                pill = next(pills)
+                meta = next(metas)
+                meta_width = meta.fontMetrics().horizontalAdvance(meta.text())
+                pill_width = pill.sizeHint().width()
+                soft = max(meta_width, pill_width)
+                hard = soft if key == "scale" else pill_width
+                result.append((soft, hard))
+            else:
+                value = next(values)
+                width = value.fontMetrics().horizontalAdvance(value.text())
+                result.append((width, width))
+        return result
 
     def apply_column_widths(self, widths: list[int]) -> None:
         """Фиксирует ширины колонок, чтобы шапка и все строки совпадали пиксель-в-пиксель."""
@@ -404,6 +450,7 @@ class MarketCard(QFrame):
         self._header_grid.setContentsMargins(*HEADER_MARGINS)
         self._header_grid.setHorizontalSpacing(COLUMN_SPACING)
 
+        self._header_labels: list[QLabel] = []
         for index, (label, stretch, _kind, _variant, _key) in enumerate(self._columns):
             cell = QLabel(label)
             cell.setObjectName("TableHead")
@@ -411,6 +458,7 @@ class MarketCard(QFrame):
             cell.setMinimumWidth(0)
             self._header_grid.addWidget(cell, 0, index, Qt.AlignmentFlag.AlignVCenter)
             self._header_grid.setColumnStretch(index, stretch)
+            self._header_labels.append(cell)
 
         return header
 
@@ -436,6 +484,8 @@ class MarketCard(QFrame):
                 row.set_placeholder()
             else:
                 row.set_row_data(data)
+        # Тексты изменились — пересчитываем ширины, чтобы meta не обрезалась.
+        self._sync_column_widths()
 
     def _column_widths(self) -> list[int]:
         total = self.contentsRect().width()
@@ -444,16 +494,46 @@ class MarketCard(QFrame):
         usable = max(0, total - margins - spacing)
         stretch_total = sum(column[1] for column in self._columns) or 1
 
-        widths = [
-            int(usable * column[1] / stretch_total)
-            for column in self._columns[:-1]
+        soft = [
+            label.fontMetrics().horizontalAdvance(label.text()) + COLUMN_TEXT_PADDING
+            for label in self._header_labels
         ]
-        widths.append(max(0, usable - sum(widths)))
+        hard = list(soft)
+        for row in self._rows.values():
+            for index, (row_soft, row_hard) in enumerate(
+                row.column_width_requirements()
+            ):
+                soft[index] = max(soft[index], row_soft + COLUMN_TEXT_PADDING)
+                hard[index] = max(hard[index], row_hard + COLUMN_TEXT_PADDING)
+
+        # Всё помещается: остаток отдаём пропорционально stretch.
+        if sum(soft) <= usable:
+            extra = usable - sum(soft)
+            widths = [
+                soft[i] + int(extra * self._columns[i][1] / stretch_total)
+                for i in range(len(self._columns))
+            ]
+            widths[-1] = usable - sum(widths[:-1])
+            return widths
+
+        # Тесно: обязательные минимумы (meta масштаба, пилюли, ТФ) не урезаем,
+        # остальное делим по недостатку; в пределе появится горизонтальный скролл.
+        base_total = sum(hard)
+        if base_total >= usable:
+            return hard
+        remaining = usable - base_total
+        deficits = [max(0, soft[i] - hard[i]) for i in range(len(self._columns))]
+        total_deficit = sum(deficits) or 1
+        widths = [
+            hard[i] + int(remaining * deficits[i] / total_deficit)
+            for i in range(len(self._columns))
+        ]
+        widths[-1] = usable - sum(widths[:-1])
         return widths
 
     def _sync_column_widths(self) -> None:
         """Одинаковые ширины колонок для шапки и строк — без сдвигов сетки."""
-        if not hasattr(self, "_header_grid"):
+        if not hasattr(self, "_header_grid") or not getattr(self, "_header_labels", None):
             return
         widths = self._column_widths()
         if not widths:

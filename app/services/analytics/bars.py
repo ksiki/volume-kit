@@ -9,7 +9,13 @@ from app.core.config import AppSettings
 
 
 def _get_reference_price(parquet_paths: list[Path]) -> float:
-    """Определяет актуальную опорную цену (медиана последних 1000 сделок самого свежего дня)."""
+    """Опорная цена — явный fallback, когда ``reference_price`` не передан.
+
+    Основной путь: ``calibration.run_calibration`` передаёт единый на биржу
+    reference_price (закрытие самого младшего ТФ). Эта функция используется
+    только если ``analyze_timeframe`` вызван без валидной опорной цены.
+    Значение — медиана последних 1000 сделок самого свежего дня кэша.
+    """
     for path in reversed(parquet_paths):
         df = pd.read_parquet(path, columns=["price"])
         if not df.empty:
@@ -48,9 +54,8 @@ def _calc_day_bars(
 
     if settings.cluster_mode == "round":
         cluster_price = np.round(np.floor((prices + 1e-9) / day_price_step + 0.5) * day_price_step, 8)
-    elif settings.cluster_mode == "ceil":
-        cluster_price = np.round(np.ceil((prices - 1e-9) / day_price_step) * day_price_step, 8)
     else:
+        # "floor" — единственный альтернативный режим (см. config._CLUSTER_MODES).
         cluster_price = np.round(np.floor((prices + 1e-9) / day_price_step) * day_price_step, 8)
 
     signed_qty = np.where(df["is_ask"].values, adj_qty, -adj_qty)

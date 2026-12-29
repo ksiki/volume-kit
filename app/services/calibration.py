@@ -8,6 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable
 
@@ -25,6 +26,7 @@ from app.services.market_data import (
     get_binance_spot_tick_size,
     get_bybit_futures_tick_size,
 )
+from app.services.market_data.atr import get_atr_lookback_days
 from app.services.storage import ensure_days_cached, get_cache_path, get_utc_dates
 
 log = logging.getLogger(__name__)
@@ -130,6 +132,7 @@ def market_specs(settings: AppSettings) -> list[dict[str, Any]]:
                     "minutes": minutes,
                     "days": days,
                     "half_life_days": _half_life_days(minutes, days, settings),
+                    "atr_days": get_atr_lookback_days(minutes, settings),
                 }
             )
 
@@ -159,17 +162,39 @@ def _format_usd(amount: float) -> str:
     return f"${amount:.0f}"
 
 
-def _compact_number(value: float) -> str:
-    """Число с двумя знаками без лишних нулей (507.20 -> 507.2)."""
-    text = f"{value:.2f}"
-    return text.rstrip("0").rstrip(".") if "." in text else text
+def _format_step(value: float) -> str:
+    """Фиксированная запись шага/тика без экспоненты и хвостовых нулей.
+
+    1e-05 -> "0.00001" (а не "1e-05"), 70.0 -> "70", 32.5 -> "32.5".
+    """
+    text = format(Decimal(str(float(value))), "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
 
 
-def _format_percentile(res: PercentileResult, reference_price: float) -> dict[str, str]:
+def _format_atr(value: float) -> str:
+    """ATR в подписи: >= 1 строго два знака (104.1 -> "104.10"),
+    < 1 — как шаг (без экспоненты и хвостовых нулей: 0.0007 -> "0.0007").
+    """
+    if value >= 1.0:
+        return f"{value:.2f}"
+    return _format_step(value)
+
+
+def _format_percentile(
+    res: PercentileResult,
+    reference_price: float,
+    step_str: str,
+) -> dict[str, str]:
+    usd = _format_usd(res.value * reference_price)
+    pos = f"#{res.row_num} / {res.total_rows}"
     return {
         "value": f"{res.value:.2f}",
-        "usd": _format_usd(res.value * reference_price),
-        "pos": f"#{res.row_num} / {res.total_rows}",
+        "usd": usd,
+        "pos": pos,
+        # Порог считается по кластерам текущего расчётного шага — фиксируем это в подписи.
+        "meta": f"{usd} • {pos} • шаг ${step_str}",
     }
 
 
@@ -190,8 +215,10 @@ def _build_row(
         "minutes": minutes,
         "days": days,
         "half_life_days": _half_life_days(minutes, days, settings),
+        "atr_days": get_atr_lookback_days(minutes, settings),
         "step_str": None,
         "atr_str": None,
+        "tick_str": None,
         "scale": None,
         "vol_1": None,
         "vol_3": None,
@@ -204,11 +231,14 @@ def _build_row(
         return row
 
     row["half_life_days"] = int(round(analysis.half_life_days))
-    row["step_str"] = f"{scale.price_step:g}"
-    row["atr_str"] = f"{scale.atr:.2f}"
+    step_str = _format_step(scale.price_step)
+    tick_str = _format_step(scale.tick_size)
+    row["step_str"] = step_str
+    row["tick_str"] = tick_str
+    row["atr_str"] = _format_atr(scale.atr)
     row["scale"] = {
         "value": str(int(scale.price_scale)),
-        "meta": f"Шаг {scale.price_step:g} • ATR {_compact_number(scale.atr)}",
+        "meta": f"Шаг ${step_str} • ATR {_format_atr(scale.atr)} • tick {tick_str}",
     }
 
     reference_price = analysis.reference_price
@@ -216,38 +246,50 @@ def _build_row(
         row["vol_1"] = _format_percentile(
             get_value_at_percent(analysis.max_volume_sorted, "MaxVolume", 1.0),
             reference_price,
+            step_str,
         )
         row["vol_3"] = _format_percentile(
             get_value_at_percent(analysis.max_volume_sorted, "MaxVolume", 3.0),
             reference_price,
+            step_str,
         )
         row["delta_1"] = _format_percentile(
             get_value_at_percent(analysis.max_delta_sorted, "MaxDelta", 1.0),
             reference_price,
+            step_str,
         )
     else:
         row["vol_3"] = _format_percentile(
             get_value_at_percent(analysis.max_volume_sorted, "MaxVolume", 3.0),
             reference_price,
+            step_str,
         )
 
     return row
 
 
-def _market_reference_price(
-    market: MarketSpec,
-    results: dict[str, TimeframeAnalysis],
+def _round_reference_price(price: float) -> float:
+    """Округление опорной цены для отображения; не ломает мелкие тики."""
+    return round(price, 2) if price >= 1.0 else float(f"{price:.8f}")
+
+
+def _market_reference_prices(
+    markets: tuple[MarketSpec, ...],
     scales: dict[str, MarketScaleInfo],
-) -> float | None:
-    for timeframe, _ in market.timeframes:
-        key = task_key(market.key, timeframe)
-        analysis = results.get(key)
-        if analysis is not None and analysis.reference_price > 0:
-            return round(analysis.reference_price, 2)
-        scale = scales.get(key)
-        if scale is not None and scale.reference_price > 0:
-            return round(scale.reference_price, 2)
-    return None
+) -> dict[str, float]:
+    """Единый reference_price на биржу: закрытие самого младшего доступного ТФ.
+
+    Нужен, чтобы все ТФ биржи нормировали ``adj_qty`` и ``day_price_step`` на одну
+    и ту же цену (убирает расхождение ~0.4% между 4h и 1h/15m).
+    """
+    refs: dict[str, float] = {}
+    for market in markets:
+        for timeframe, _ in reversed(market.timeframes):
+            scale = scales.get(task_key(market.key, timeframe))
+            if scale is not None and scale.reference_price > 0:
+                refs[market.key] = float(scale.reference_price)
+                break
+    return refs
 
 
 
@@ -276,6 +318,9 @@ def run_calibration(
 
     specs = market_specs(settings)
     days_map = _timeframe_days(settings)
+    # ВАЖНО: асимметрия 15/30 — осознанное требование торговой стратегии.
+    # Binance Spot (15) — старший контекст, ByBit Futures (30) — более мелкая
+    # сетка для точки входа. Не выравнивать без отдельного решения по стратегии.
     clusters = {
         SPOT_KEY: settings.spot_clusters,
         FUTURES_KEY: settings.futures_clusters,
@@ -424,8 +469,11 @@ def run_calibration(
         return sum(1 for date_str in window if date_str not in returned)
 
     # 4. Кластерный анализ всех наборов параллельно.
+    # Единый reference_price на биржу: закрытие самого младшего доступного ТФ.
+    # Иначе 4h/1h/15m нормировали объём и шаг на разные цены (~0.4% расхождения).
+    market_refs = _market_reference_prices(MARKETS, scales)
     analysis_tasks: list[
-        tuple[MarketSpec, str, int, int, list[Path], MarketScaleInfo]
+        tuple[MarketSpec, str, int, int, list[Path], MarketScaleInfo, float]
     ] = []
     for market in MARKETS:
         for timeframe, minutes in market.timeframes:
@@ -449,7 +497,15 @@ def run_calibration(
                 )
                 continue
             analysis_tasks.append(
-                (market, timeframe, minutes, days, window_paths, scale)
+                (
+                    market,
+                    timeframe,
+                    minutes,
+                    days,
+                    window_paths,
+                    scale,
+                    market_refs.get(market.key, scale.reference_price),
+                )
             )
 
     results: dict[str, TimeframeAnalysis] = {}
@@ -468,10 +524,18 @@ def run_calibration(
                 window_paths,
                 scale.price_scale,
                 scale.price_step,
-                scale.reference_price,
+                reference_price,
                 settings=settings,
             ): (market, timeframe)
-            for market, timeframe, minutes, days, window_paths, scale in analysis_tasks
+            for (
+                market,
+                timeframe,
+                minutes,
+                days,
+                window_paths,
+                scale,
+                reference_price,
+            ) in analysis_tasks
         }
         for future in as_completed(submitted_analysis):
             market, timeframe = submitted_analysis[future]
@@ -518,10 +582,12 @@ def run_calibration(
     elapsed = round(time.perf_counter() - t_total, 2)
     log.info(f"Калибровка {settings.symbol} завершена за {elapsed:.2f}с")
 
+    spot_ref = market_refs.get(SPOT_KEY)
+    fut_ref = market_refs.get(FUTURES_KEY)
     report: dict[str, Any] = {
         "symbol": settings.symbol,
-        "spot_ref_price": _market_reference_price(MARKETS[0], results, scales),
-        "fut_ref_price": _market_reference_price(MARKETS[1], results, scales),
+        "spot_ref_price": _round_reference_price(spot_ref) if spot_ref else None,
+        "fut_ref_price": _round_reference_price(fut_ref) if fut_ref else None,
         "elapsed_sec": elapsed,
         "updated_at": datetime.now().strftime("%H:%M:%S"),
         "markets": markets_report,

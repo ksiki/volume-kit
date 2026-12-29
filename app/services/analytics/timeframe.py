@@ -16,6 +16,7 @@ from app.services.analytics.weighting import (
     _compute_day_damping_weights,
     _get_half_life_days,
 )
+from app.services.market_data.atr import weekend_filter_mask
 
 log = logging.getLogger(__name__)
 
@@ -37,7 +38,8 @@ def analyze_timeframe(
     Прогоняет историю таймфрейма:
     - ценовая нормировка объёма и шага кластера;
     - модуль дельты (|MaxDelta|);
-    - исключение выходных для ТФ <= 15m;
+    - исключение выходных (Сб/Вс UTC) по единому правилу ``weekend_filter_mask``
+      для всех ТФ <= ``WEEKEND_FILTER_MAX_TF`` (по умолчанию 240 => 4h включительно);
     - экспоненциальный time-decay и демпфирование дней-выбросов.
     """
     t_start = time.perf_counter()
@@ -60,14 +62,16 @@ def analyze_timeframe(
     all_bars = all_bars.sort_values("bar_time_ms", kind="mergesort").reset_index(drop=True)
     dt_utc = pd.to_datetime(all_bars["bar_time_ms"], unit="ms", utc=True)
 
-    # Исключаем Сб/Вс (UTC) для внутридневных ТФ <= 15m
+    # Исключаем Сб/Вс (UTC) по единому правилу (см. weekend_filter_mask)
     excluded_weekend_bars = 0
-    if timeframe_min <= 60:
-        weekday_mask = dt_utc.dt.dayofweek < 5
-        if int(weekday_mask.sum()) >= 50:
-            excluded_weekend_bars = int((~weekday_mask).sum())
-            all_bars = all_bars.loc[weekday_mask].reset_index(drop=True)
-            dt_utc = dt_utc.loc[weekday_mask].reset_index(drop=True)
+    if timeframe_min <= settings.weekend_filter_max_tf:
+        keep_mask = weekend_filter_mask(
+            all_bars["bar_time_ms"].to_numpy(), timeframe_min, settings
+        )
+        excluded_weekend_bars = int((~keep_mask).sum())
+        if excluded_weekend_bars > 0:
+            all_bars = all_bars.loc[keep_mask].reset_index(drop=True)
+            dt_utc = dt_utc.loc[keep_mask].reset_index(drop=True)
         else:
             log.warning(
                 f"Слишком мало будничных баров для {exchange} {timeframe} — выходные оставлены"

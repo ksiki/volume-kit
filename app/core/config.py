@@ -16,6 +16,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Список отслеживаемых тикеров для быстрого переключения в топбаре.
     # Полностью совместим с SYMBOL: текущий SYMBOL всегда присутствует в списке.
     "WATCHLIST_SYMBOLS": ["BTCUSDT", "ETHUSDT", "SOLUSDT"],
+    # ВАЖНО: асимметрия 15/30 — осознанное требование торговой стратегии.
+    # Binance Spot (15) — старший контекст, ByBit Futures (30) — более мелкая
+    # сетка для точки входа. Не выравнивать без отдельного решения по стратегии.
     "SPOT_CLUSTERS": 15,
     "FUTURES_CLUSTERS": 30,
     "DAYS_BINANCE_4H": 120,
@@ -34,6 +37,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "1440": 90,
     },
     "ATR_WINSOR_PCT": 95.0,
+    # Робастный потолок TR через MAD: upper = median + k * 1.4826 * MAD (при MAD > 0).
+    # Берётся min(p95-квантиль, MAD-потолок), чтобы винзоризация не «залипала»
+    # при затяжном стрессе длиннее 5% окна.
+    "ATR_MAD_CAP_K": 3.0,
+    # Единое правило фильтра выходных (Сб/Вс UTC) для всех ТФ <= порога (в минутах).
+    # 240 => 5m/15m/1h/4h фильтруются одинаково; 1d (1440) — нет.
+    "WEEKEND_FILTER_MAX_TF": 240,
     "SCALE_ROUNDING_RULES": [
         [20, 1],
         [50, 2],
@@ -141,7 +151,14 @@ def _load_or_create_config(config_path: Path) -> dict[str, Any]:
     unknown_keys = [k for k in user_data if k not in DEFAULT_CONFIG]
     for key in unknown_keys:
         merged.pop(key, None)
-    if missing_keys or unknown_keys:
+
+    # Защита от вручную испорченного CLUSTER_MODE: неизвестный режим -> 'round'.
+    raw_mode = merged.get("CLUSTER_MODE")
+    sanitized_mode = _sanitize_cluster_mode(raw_mode)
+    mode_changed = sanitized_mode != str(raw_mode)
+    merged["CLUSTER_MODE"] = sanitized_mode
+
+    if missing_keys or unknown_keys or mode_changed:
         _write_config(config_path, merged)
         if missing_keys:
             print(
@@ -164,8 +181,55 @@ def _parse_int_map(raw: dict[str, Any]) -> dict[int, int]:
     return {int(k): int(v) for k, v in raw.items()}
 
 
-def _parse_float_map(raw: dict[str, Any]) -> dict[int, float]:
-    return {int(k): float(v) for k, v in raw.items()}
+_CLUSTER_MODES: tuple[str, ...] = ("round", "floor")
+
+# Фолбэк для half-life, если ключ ТФ отсутствует и в дефолтах, и в конфиге.
+DEFAULT_HALF_LIFE_DAYS: float = 7.0
+
+
+def _sanitize_cluster_mode(raw: Any) -> str:
+    """Приводит CLUSTER_MODE к допустимому значению; неизвестное -> дефолт 'round'."""
+    mode = str(raw).strip().lower()
+    return mode if mode in _CLUSTER_MODES else "round"
+
+
+def _parse_positive_float_map(
+    raw: Any,
+    defaults: dict[str, Any],
+    label: str,
+) -> dict[str, float]:
+    """Разбирает словарь {ТФ: положительный float}; невалидные значения -> дефолт.
+
+    ``defaults`` — эталонный словарь (из DEFAULT_CONFIG) с ключами-строками.
+    Для ключа, отсутствующего в дефолтах, используется ``DEFAULT_HALF_LIFE_DAYS``,
+    чтобы нулевой/битый half-life никогда не попадал в расчёт (деление на ноль
+    в весах time-decay).
+    """
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(f"{label} должен быть непустым словарём")
+    clean: dict[str, float] = {}
+    for key, value in raw.items():
+        tf_key = str(int(key))
+        fallback = float(defaults.get(tf_key, DEFAULT_HALF_LIFE_DAYS))
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            number = fallback
+        if not math.isfinite(number) or number <= 0.0:
+            number = fallback
+        clean[tf_key] = number
+    return clean
+
+
+def _parse_positive_float(raw: Any, default: float, *, minimum: float) -> float:
+    """Положительный float из конфига с откатом к дефолту при мусоре."""
+    try:
+        number = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(number) or number < minimum:
+        return default
+    return number
 
 
 def _parse_scale_rules(raw: list[list[Any]]) -> list[tuple[float, int]]:
@@ -247,7 +311,7 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
     watchlist = _parse_watchlist(merged.get("WATCHLIST_SYMBOLS"), symbol)
 
     cluster_mode = str(merged["CLUSTER_MODE"]).strip().lower()
-    if cluster_mode not in ("round", "floor"):
+    if cluster_mode not in _CLUSTER_MODES:
         raise ValueError("CLUSTER_MODE должен быть 'round' или 'floor'")
 
     atr_map_raw = merged["ATR_LOOKBACK_DAYS"]
@@ -255,10 +319,29 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("ATR_LOOKBACK_DAYS должен быть непустым словарём")
     atr_map = {str(int(k)): int(v) for k, v in atr_map_raw.items()}
 
-    hl_map_raw = merged["HALF_LIFE_DAYS"]
-    if not isinstance(hl_map_raw, dict) or not hl_map_raw:
-        raise ValueError("HALF_LIFE_DAYS должен быть непустым словарём")
-    hl_map = {str(int(k)): float(v) for k, v in hl_map_raw.items()}
+    hl_map = _parse_positive_float_map(
+        merged["HALF_LIFE_DAYS"],
+        DEFAULT_CONFIG["HALF_LIFE_DAYS"],
+        "HALF_LIFE_DAYS",
+    )
+
+    atr_mad_cap_k = _parse_positive_float(
+        merged.get("ATR_MAD_CAP_K", DEFAULT_CONFIG["ATR_MAD_CAP_K"]),
+        float(DEFAULT_CONFIG["ATR_MAD_CAP_K"]),
+        minimum=1e-9,
+    )
+
+    weekend_filter_max_tf = int(
+        _clamp(
+            _parse_positive_float(
+                merged.get("WEEKEND_FILTER_MAX_TF", DEFAULT_CONFIG["WEEKEND_FILTER_MAX_TF"]),
+                float(DEFAULT_CONFIG["WEEKEND_FILTER_MAX_TF"]),
+                minimum=0.0,
+            ),
+            0.0,
+            1440.0,
+        )
+    )
 
     rules_raw = merged["SCALE_ROUNDING_RULES"]
     if not isinstance(rules_raw, list) or not rules_raw:
@@ -311,6 +394,8 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
         "CLUSTER_MODE": cluster_mode,
         "ATR_LOOKBACK_DAYS": atr_map,
         "ATR_WINSOR_PCT": float(merged["ATR_WINSOR_PCT"]),
+        "ATR_MAD_CAP_K": atr_mad_cap_k,
+        "WEEKEND_FILTER_MAX_TF": weekend_filter_max_tf,
         "SCALE_ROUNDING_RULES": clean_rules,
         "HALF_LIFE_DAYS": hl_map,
         "OUTLIER_DAY_MAX_RATIO": float(merged["OUTLIER_DAY_MAX_RATIO"]),
@@ -366,6 +451,8 @@ class AppSettings:
     cluster_mode: str
     atr_lookback_days: dict[int, int]
     atr_winsor_pct: float
+    atr_mad_cap_k: float
+    weekend_filter_max_tf: int
     scale_rounding_rules: tuple[tuple[float, int], ...]
     half_life_days: dict[int, float]
     outlier_day_max_ratio: float
@@ -420,11 +507,34 @@ class AppSettings:
             days_bybit_1h=int(merged["DAYS_BYBIT_1H"]),
             days_bybit_15m=int(merged["DAYS_BYBIT_15M"]),
             days_bybit_5m=int(merged["DAYS_BYBIT_5M"]),
-            cluster_mode=str(merged["CLUSTER_MODE"]).strip().lower(),
+            cluster_mode=_sanitize_cluster_mode(merged["CLUSTER_MODE"]),
             atr_lookback_days=_parse_int_map(merged["ATR_LOOKBACK_DAYS"]),
             atr_winsor_pct=float(merged["ATR_WINSOR_PCT"]),
+            atr_mad_cap_k=_parse_positive_float(
+                merged.get("ATR_MAD_CAP_K", DEFAULT_CONFIG["ATR_MAD_CAP_K"]),
+                float(DEFAULT_CONFIG["ATR_MAD_CAP_K"]),
+                minimum=1e-9,
+            ),
+            weekend_filter_max_tf=int(
+                _clamp(
+                    _parse_positive_float(
+                        merged.get("WEEKEND_FILTER_MAX_TF", DEFAULT_CONFIG["WEEKEND_FILTER_MAX_TF"]),
+                        float(DEFAULT_CONFIG["WEEKEND_FILTER_MAX_TF"]),
+                        minimum=0.0,
+                    ),
+                    0.0,
+                    1440.0,
+                )
+            ),
             scale_rounding_rules=tuple(_parse_scale_rules(merged["SCALE_ROUNDING_RULES"])),
-            half_life_days=_parse_float_map(merged["HALF_LIFE_DAYS"]),
+            half_life_days={
+                int(k): v
+                for k, v in _parse_positive_float_map(
+                    merged["HALF_LIFE_DAYS"],
+                    DEFAULT_CONFIG["HALF_LIFE_DAYS"],
+                    "HALF_LIFE_DAYS",
+                ).items()
+            },
             outlier_day_max_ratio=float(merged["OUTLIER_DAY_MAX_RATIO"]),
             outlier_day_min_weight=float(merged["OUTLIER_DAY_MIN_WEIGHT"]),
             download_workers=int(merged["DOWNLOAD_WORKERS"]),

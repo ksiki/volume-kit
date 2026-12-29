@@ -1,6 +1,8 @@
 """Масштаб цены кластеров и правила его округления."""
 
 import logging
+import math
+from decimal import ROUND_HALF_UP, Decimal
 
 from app.core.config import AppSettings
 from app.services.market_data.atr import (
@@ -15,14 +17,28 @@ from app.services.market_data.models import MarketScaleInfo
 log = logging.getLogger(__name__)
 
 
+def _round_half_up_div(value: float, step: int) -> int:
+    """Делит value на step и округляет половины вверх (не банковское округление).
+
+    Пример: 7250 / 500 = 14.5 -> 15 (а не 14, как даёт встроенный round()).
+    """
+    ratio = Decimal(str(float(value))) / Decimal(int(step))
+    return int(ratio.quantize(Decimal(1), rounding=ROUND_HALF_UP))
+
+
 def round_scale(value: float, settings: AppSettings) -> int:
-    """Плавно округляет масштаб цены до ближайшего шага из SCALE_ROUNDING_RULES."""
-    if value <= 0:
+    """Плавно округляет масштаб цены до ближайшего шага из SCALE_ROUNDING_RULES.
+
+    Округление классическое «половина вверх» (ROUND_HALF_UP): масштаб — это
+    множитель тика, и асимметрия банковского округления на полу-точках
+    (14.5 -> 14 против 13.5 -> 14) давала бы скачки шага цены на 3-4%.
+    """
+    if value <= 0 or not math.isfinite(value):
         return 1
     for limit, step in settings.scale_rounding_rules:
         if value <= limit:
-            return max(1, int(round(value / step) * step))
-    return max(1, int(round(value)))
+            return max(1, _round_half_up_div(value, step) * step)
+    return max(1, _round_half_up_div(value, 1))
 
 
 def compute_scale_info(

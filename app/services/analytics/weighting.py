@@ -11,8 +11,14 @@ log = logging.getLogger(__name__)
 
 
 def _get_half_life_days(timeframe_min: int, total_days: int, settings: AppSettings) -> float:
-    if timeframe_min in settings.half_life_days:
-        return float(settings.half_life_days[timeframe_min])
+    """Half-life для time-decay; ``<= 0`` и отсутствие ключа -> безопасный фолбэк.
+
+    Защита от ZeroDivisionError в весах ``0.5 ** (age / half_life)`` (аналогично
+    правилам в ``atr.py`` и ``calibration.py``).
+    """
+    hl = settings.half_life_days.get(timeframe_min)
+    if hl is not None and hl > 0:
+        return float(hl)
     return max(2.0, total_days / 3.0)
 
 

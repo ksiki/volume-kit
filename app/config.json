@@ -23,6 +23,8 @@
     "1440": 90
   },
   "ATR_WINSOR_PCT": 95.0,
+  "ATR_MAD_CAP_K": 3.0,
+  "WEEKEND_FILTER_MAX_TF": 240,
   "SCALE_ROUNDING_RULES": [
     [
       20,
