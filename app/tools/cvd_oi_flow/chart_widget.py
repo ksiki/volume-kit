@@ -7,6 +7,8 @@ QPixmap + оверлей заголовков/crosshair), hover/tooltip (Alt-onl
 
 from __future__ import annotations
 
+import copy
+import logging
 import math
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, Signal
@@ -27,6 +29,7 @@ from app.tools.cvd_oi_flow.base_render import (
 )
 from app.tools.cvd_oi_flow.chart_data import ChartData
 from app.tools.cvd_oi_flow.drawing_renderer import build_scene, paint_drawings
+from app.tools.cvd_oi_flow.drawing_storage import DrawingsRepository
 from app.tools.cvd_oi_flow.drawings import (
     DEFAULT_DRAW_COLOR,
     MMB_DRAG_THRESHOLD_PX,
@@ -92,6 +95,9 @@ _MAX_BASE_SIDE = 8192
 _MAX_BASE_PIXELS = 16_000_000
 _SETTLE_MS = 120
 _HOVER_THROTTLE_MS = 8
+_MAX_UNDO = 100
+
+log = logging.getLogger(__name__)
 
 _CURSOR_SHAPES: dict[str, Qt.CursorShape] = {
     "cross": Qt.CursorShape.CrossCursor,
@@ -108,6 +114,15 @@ _TOOL_KEYS: dict[int, str] = {
     Qt.Key.Key_V: TOOL_VLINE,
     Qt.Key.Key_M: TOOL_MEASURE,
 }
+
+
+def _same_drawings_content(first: DrawingSet, second: DrawingSet) -> bool:
+    """Сравнение содержимого наборов без учёта выделения."""
+    return (
+        first.hlines == second.hlines
+        and first.trendlines == second.trendlines
+        and first.vlines == second.vlines
+    )
 
 
 def _normalize_weights(weights: dict[str, float] | None) -> dict[str, float]:
@@ -134,7 +149,12 @@ class CvdOiFlowChart(QWidget):
     tool_mode_changed = Signal(str)
     drawings_changed = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        drawing_storage: DrawingsRepository | None = None,
+    ) -> None:
         super().__init__(parent)
         self._bundle: DashboardBundle | None = None
         self._data: ChartData | None = None
@@ -171,9 +191,15 @@ class CvdOiFlowChart(QWidget):
         self._drag_start_heights: tuple[float, float] = (0.0, 0.0)
         self._jump_rect: QRectF | None = None
         self._tooltip_index: int | None = None
-        # Stage 4: инструменты рисования и линейка (сессионно, per-symbol).
+        # Stage 4: инструменты рисования и линейка (per-symbol).
         self._drawing_store = DrawingStore()
+        self._drawing_storage: DrawingsRepository | None = drawing_storage
         self._drawings: DrawingSet | None = None
+        self._drawings_symbol: str = ""
+        self._drawings_loaded_symbols: set[str] = set()
+        self._undo_stack: list[DrawingSet] = []
+        self._redo_stack: list[DrawingSet] = []
+        self._drag_snapshot: DrawingSet | None = None
         self._tool_mode = TOOL_CURSOR
         self._pending: PendingDraw | None = None
         self._pending_pos: QPointF | None = None
@@ -276,7 +302,12 @@ class CvdOiFlowChart(QWidget):
         if symbol_changed:
             # Stage 5B: ручной якорь CVD живёт в пределах символа.
             self._cvd_anchor_ts_ms = None
-        self._drawings = self._drawing_store.for_symbol(bundle.symbol)
+            # Undo/Redo не смешиваем между тикерами.
+            self._undo_stack.clear()
+            self._redo_stack.clear()
+            self._drag_snapshot = None
+        self._drawings_symbol = str(bundle.symbol)
+        self._drawings = self._load_drawings_for_symbol(bundle.symbol)
         self._pending = None
         self._pending_pos = None
         self._measure = None
@@ -476,6 +507,7 @@ class CvdOiFlowChart(QWidget):
     def clear_drawings(self) -> None:
         """Очистить все рисунки текущего символа, незавершённое рисование и линейку."""
         if self._drawings is not None:
+            self._push_undo_snapshot()
             self._drawings.clear()
         self._pending = None
         self._pending_pos = None
@@ -483,10 +515,13 @@ class CvdOiFlowChart(QWidget):
         self._measure_live = False
         self._measure_dragging = False
         self._drawing_drag = None
+        self._drag_snapshot = None
         self._hover_hit = None
         self._mmb_start = None
         self._mmb_panel = None
         self._mmb_armed_click = False
+        # «Очистить» удаляет сохранённые фигуры только текущего тикера.
+        self._persist_drawings()
         self.drawings_changed.emit()
         self.update()
 
@@ -502,10 +537,125 @@ class CvdOiFlowChart(QWidget):
             "cvd_mode": str(getattr(params, "cvd_mode", "window") or "window"),
         }
 
+    def _load_drawings_for_symbol(self, symbol: str) -> DrawingSet:
+        """Возвращает набор символа, один раз подгружая его из персистентного хранилища."""
+        key = str(symbol).strip().upper()
+        drawing_set = self._drawing_store.for_symbol(str(symbol))
+        storage = self._drawing_storage
+        if storage is None or not key or key in self._drawings_loaded_symbols:
+            return drawing_set
+        self._drawings_loaded_symbols.add(key)
+        try:
+            loaded = storage.load_symbol(key)
+        except Exception:
+            log.warning(
+                "Не удалось загрузить сохранённые рисунки для %s", key, exc_info=True
+            )
+            loaded = None
+        if loaded is not None:
+            drawing_set.clear()
+            drawing_set.hlines.extend(loaded.hlines)
+            drawing_set.trendlines.extend(loaded.trendlines)
+            drawing_set.vlines.extend(loaded.vlines)
+        return drawing_set
+
+    def _persist_drawings(self) -> None:
+        """Синхронизирует текущий набор символа с хранилищем (ошибки не роняют UI)."""
+        storage = self._drawing_storage
+        drawing_set = self._drawings
+        symbol = self._drawings_symbol
+        if storage is None or drawing_set is None or not symbol:
+            return
+        try:
+            if drawing_set.count() == 0:
+                storage.delete_symbol(symbol)
+            else:
+                storage.save_symbol(symbol, drawing_set)
+        except Exception:
+            log.warning(
+                "Не удалось сохранить рисунки для %s", symbol, exc_info=True
+            )
+
+    def _snapshot_current(self) -> DrawingSet | None:
+        if self._drawings is None:
+            return None
+        return copy.deepcopy(self._drawings)
+
+    def _push_undo_snapshot(self, snapshot: DrawingSet | None = None) -> None:
+        snap = snapshot if snapshot is not None else self._snapshot_current()
+        if snap is None:
+            return
+        snap.selected_id = None
+        self._undo_stack.append(snap)
+        if len(self._undo_stack) > _MAX_UNDO:
+            del self._undo_stack[0]
+        self._redo_stack.clear()
+
+    def _restore_snapshot(self, snapshot: DrawingSet) -> None:
+        drawing_set = self._ensure_drawings()
+        drawing_set.clear()
+        drawing_set.hlines.extend(copy.deepcopy(snapshot.hlines))
+        drawing_set.trendlines.extend(copy.deepcopy(snapshot.trendlines))
+        drawing_set.vlines.extend(copy.deepcopy(snapshot.vlines))
+
+    def _reset_transient_drawing_state(self) -> None:
+        self._pending = None
+        self._pending_pos = None
+        self._measure = None
+        self._measure_live = False
+        self._measure_dragging = False
+        self._drawing_drag = None
+        self._drag_snapshot = None
+        self._hover_hit = None
+        self._mmb_start = None
+        self._mmb_panel = None
+        self._mmb_armed_click = False
+
+    @property
+    def can_undo(self) -> bool:
+        return bool(self._undo_stack)
+
+    @property
+    def can_redo(self) -> bool:
+        return bool(self._redo_stack)
+
+    def undo_drawings(self) -> bool:
+        """Отменить последнее изменение рисунков текущего символа."""
+        if not self._undo_stack:
+            return False
+        current = self._snapshot_current()
+        target = self._undo_stack.pop()
+        if current is not None:
+            current.selected_id = None
+            self._redo_stack.append(current)
+        self._reset_transient_drawing_state()
+        self._restore_snapshot(target)
+        self._persist_drawings()
+        self.drawings_changed.emit()
+        self.update()
+        return True
+
+    def redo_drawings(self) -> bool:
+        """Повторить отменённое изменение рисунков текущего символа."""
+        if not self._redo_stack:
+            return False
+        current = self._snapshot_current()
+        target = self._redo_stack.pop()
+        if current is not None:
+            current.selected_id = None
+            self._undo_stack.append(current)
+        self._reset_transient_drawing_state()
+        self._restore_snapshot(target)
+        self._persist_drawings()
+        self.drawings_changed.emit()
+        self.update()
+        return True
+
     def _ensure_drawings(self) -> DrawingSet:
         if self._drawings is None:
             symbol = self._bundle.symbol if self._bundle is not None else ""
-            self._drawings = self._drawing_store.for_symbol(symbol)
+            self._drawings_symbol = str(symbol)
+            self._drawings = self._load_drawings_for_symbol(symbol)
         return self._drawings
 
     def _cancel_pending(self) -> None:
@@ -1119,7 +1269,9 @@ class CvdOiFlowChart(QWidget):
                 cvd_mode=visibility["cvd_mode"],
             ),
         )
+        self._push_undo_snapshot()
         self._ensure_drawings().hlines.append(line)
+        self._persist_drawings()
         self.set_tool_mode(TOOL_CURSOR)
         self.drawings_changed.emit()
         self.update()
@@ -1137,7 +1289,9 @@ class CvdOiFlowChart(QWidget):
         )
         t_ms = snap_ts_ms(data.times_ms, data.step_ms, raw_ts)
         line = VLine(id=new_drawing_id(), t_ms=int(t_ms), color=DEFAULT_DRAW_COLOR)
+        self._push_undo_snapshot()
         self._ensure_drawings().vlines.append(line)
+        self._persist_drawings()
         self.set_tool_mode(TOOL_CURSOR)
         self.drawings_changed.emit()
         self.update()
@@ -1171,7 +1325,9 @@ class CvdOiFlowChart(QWidget):
                     cvd_mode=visibility["cvd_mode"],
                 ),
             )
+            self._push_undo_snapshot()
             self._ensure_drawings().trendlines.append(line)
+            self._persist_drawings()
             self._cancel_pending()
             self.set_tool_mode(TOOL_CURSOR)
             self.drawings_changed.emit()
@@ -1324,6 +1480,8 @@ class CvdOiFlowChart(QWidget):
         self._hover_hit = dhit
         self._panning = False
         self._drag = "none"
+        # Снимок «до перетаскивания»: попадёт в undo-стек только если рисунок сдвинулся.
+        self._drag_snapshot = self._snapshot_current()
         self.update()
         return True
 
@@ -1868,6 +2026,17 @@ class CvdOiFlowChart(QWidget):
         if self._drawing_drag is not None:
             self._handle_drawing_drag_move(event.position(), event.modifiers())
             self._drawing_drag = None
+            snapshot = self._drag_snapshot
+            self._drag_snapshot = None
+            current = self._drawings
+            if (
+                snapshot is not None
+                and current is not None
+                and not _same_drawings_content(snapshot, current)
+            ):
+                self._push_undo_snapshot(snapshot)
+                self._persist_drawings()
+                self.drawings_changed.emit()
             self.setCursor(Qt.CursorShape.ArrowCursor)
             self.update()
             event.accept()
@@ -1973,8 +2142,11 @@ class CvdOiFlowChart(QWidget):
         ds = self._drawings
         if ds is None or ds.selected_id is None:
             return False
+        self._push_undo_snapshot()
         if not ds.remove(ds.selected_id):
+            self._undo_stack.pop()
             return False
+        self._persist_drawings()
         self._drawing_drag = None
         self._hover_hit = None
         self.drawings_changed.emit()
@@ -1992,6 +2164,16 @@ class CvdOiFlowChart(QWidget):
             return
         if key == Qt.Key.Key_Escape:
             self._handle_escape()
+            event.accept()
+            return
+        mods = event.modifiers()
+        ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        if ctrl and key == Qt.Key.Key_Z:
+            redo = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+            if (self.redo_drawings() if redo else self.undo_drawings()):
+                event.accept()
+                return
+        if ctrl and key == Qt.Key.Key_Y and self.redo_drawings():
             event.accept()
             return
         if key in (

@@ -14,6 +14,8 @@ else:
 
 CONFIG_PATH = BASE_DIR / "config.json"
 PROXIES_PATH = BASE_DIR / "proxies.json"
+# Пользовательские рисунки CVD & OI Flow (персистентные, per-symbol).
+DRAWINGS_PATH = BASE_DIR / "drawings.json"
 CACHE_DIR = BASE_DIR / "data_cache"
 OUTPUT_DIR = BASE_DIR / "output"
 WEB_PROFILE_DIR = BASE_DIR / "web_profile"

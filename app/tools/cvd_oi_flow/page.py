@@ -22,8 +22,10 @@ from PySide6.QtWidgets import (
 )
 
 from app.core.config import DEFAULT_CONFIG, ConfigService
+from app.core.paths import DRAWINGS_PATH
 from app.services.cvd_oi_flow.models import DashboardBundle, DashboardParams
 from app.tools.cvd_oi_flow.chart_widget import CvdOiFlowChart
+from app.tools.cvd_oi_flow.drawing_storage import DrawingsRepository
 from app.tools.cvd_oi_flow.drawings import (
     TOOL_CURSOR,
     TOOL_HLINE,
@@ -123,7 +125,12 @@ class CvdOiFlowPage(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        self.chart = CvdOiFlowChart()
+        # Персистентное хранилище рисунков: только в приложении (config передан),
+        # в тестах с config=None график остаётся полностью in-memory.
+        self._drawing_storage: DrawingsRepository | None = (
+            DrawingsRepository(DRAWINGS_PATH) if self._config is not None else None
+        )
+        self.chart = CvdOiFlowChart(drawing_storage=self._drawing_storage)
         self.chart.panel_weights_changed.connect(self._on_panel_weights_changed)
         root.addWidget(self._build_toolbar())
         self.chart.tool_mode_changed.connect(self._on_chart_tool_mode_changed)
@@ -382,6 +389,24 @@ class CvdOiFlowPage(QWidget):
         row2.addWidget(self._status_lbl)
         row2.addWidget(self._live_cb)
 
+        self._undo_btn = QPushButton("↶")
+        self._undo_btn.setObjectName("SecondaryBtn")
+        self._undo_btn.setFixedHeight(26)
+        self._undo_btn.setFixedWidth(32)
+        self._undo_btn.setToolTip("Отменить последнее изменение рисунков (Ctrl+Z)")
+        self._undo_btn.setEnabled(False)
+        self._undo_btn.clicked.connect(self._on_undo_clicked)
+        row2.addWidget(self._undo_btn)
+
+        self._redo_btn = QPushButton("↷")
+        self._redo_btn.setObjectName("SecondaryBtn")
+        self._redo_btn.setFixedHeight(26)
+        self._redo_btn.setFixedWidth(32)
+        self._redo_btn.setToolTip("Повторить отменённое изменение (Ctrl+Y / Ctrl+Shift+Z)")
+        self._redo_btn.setEnabled(False)
+        self._redo_btn.clicked.connect(self._on_redo_clicked)
+        row2.addWidget(self._redo_btn)
+
         self._clear_drawings_btn = QPushButton("Очистить")
         self._clear_drawings_btn.setObjectName("SecondaryBtn")
         self._clear_drawings_btn.setFixedHeight(26)
@@ -395,6 +420,7 @@ class CvdOiFlowPage(QWidget):
         self._clear_drawings_btn.clicked.connect(self.chart.clear_drawings)
         row2.addWidget(self._clear_drawings_btn)
         outer.addLayout(row2)
+        self._update_clear_button()
         return bar
 
     # ==================== СОСТОЯНИЕ / ПАРАМЕТРЫ ====================
@@ -650,6 +676,12 @@ class CvdOiFlowPage(QWidget):
                 btn.setProperty("active", active)
                 repolish(btn)
 
+    def _on_undo_clicked(self) -> None:
+        self.chart.undo_drawings()
+
+    def _on_redo_clicked(self) -> None:
+        self.chart.redo_drawings()
+
     def _update_clear_button(self) -> None:
         btn = getattr(self, "_clear_drawings_btn", None)
         if btn is None:
@@ -657,6 +689,12 @@ class CvdOiFlowPage(QWidget):
         count = self.chart.drawing_count
         btn.setEnabled(count > 0 or self.chart.has_measure)
         btn.setText(f"Очистить · {count}" if count > 0 else "Очистить")
+        undo_btn = getattr(self, "_undo_btn", None)
+        if undo_btn is not None:
+            undo_btn.setEnabled(self.chart.can_undo)
+        redo_btn = getattr(self, "_redo_btn", None)
+        if redo_btn is not None:
+            redo_btn.setEnabled(self.chart.can_redo)
 
     def _toolbar_state_payload(self) -> dict[str, object]:
         payload: dict[str, object] = {
