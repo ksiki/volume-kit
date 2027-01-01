@@ -13,6 +13,7 @@ DASH = "—"
 REGIME_COLORS: dict[Regime, str] = {
     Regime.ALTSEASON: PALETTE["ok"],
     Regime.EARLY_ROTATION: PALETTE["accent"],
+    Regime.DEFENSIVE_ROTATION: PALETTE["warn"],
     Regime.BTC_SEASON: PALETTE["spot"],
     Regime.RISK_OFF_DUMP: PALETTE["err"],
     Regime.NEUTRAL_CHOP: PALETTE["text_secondary"],

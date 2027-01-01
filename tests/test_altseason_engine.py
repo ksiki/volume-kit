@@ -121,6 +121,74 @@ def _alts_four_up_two_down() -> list[tuple[str, str, float, float, int | None]]:
     return specs
 
 
+def make_raw_paths(
+    btc_close: np.ndarray,
+    alt_paths: list[tuple[str, str, np.ndarray]],
+    *,
+    window_days: int = 180,
+    btc_qv: float = 5e8,
+    alt_qv: float = 1e8,
+) -> AltseasonRaw:
+    """Сырые данные из явных траекторий close (для тестов режимов/доходностей)."""
+    days = len(btc_close)
+    btc_arr = np.asarray(btc_close, dtype=float)
+    spot = {"BTCUSDT": _frame(btc_arr, np.full(days, btc_qv))}
+    fut = {"BTCUSDT": _frame(btc_arr, np.full(days, btc_qv))}
+    universe = [
+        UniverseCoin(
+            symbol="BTCUSDT",
+            base_asset="BTC",
+            rank=0,
+            tier="benchmark",
+            market_cap_usd=1e12,
+            quote_volume_24h_usd=btc_qv,
+            has_spot=True,
+            has_futures=True,
+            rank_source="coingecko",
+        )
+    ]
+    for position, (base, tier, closes) in enumerate(alt_paths, start=1):
+        frame = _frame(np.asarray(closes, dtype=float), np.full(days, alt_qv))
+        symbol = f"{base}USDT"
+        spot[symbol] = frame
+        fut[symbol] = frame
+        universe.append(
+            UniverseCoin(
+                symbol=symbol,
+                base_asset=base,
+                rank=position,
+                tier=tier,
+                market_cap_usd=1e9,
+                quote_volume_24h_usd=alt_qv,
+                has_spot=True,
+                has_futures=True,
+                rank_source="coingecko",
+            )
+        )
+    params = AltseasonParams(
+        universe_size=max(1, len(alt_paths)), window_days=window_days
+    )
+    return AltseasonRaw(
+        params=params,
+        universe=universe,
+        spot_klines=spot,
+        fut_klines=fut,
+        deriv=None,
+        macro=None,
+        warnings=[],
+        fetched_at_ms=START + days * DAY_MS,
+        cache_info={"source": "test"},
+    )
+
+
+def _linear_last30(days: int, change: float, start_value: float = 100.0) -> np.ndarray:
+    """Плоская цена, затем равномерное изменение на последних 30 днях."""
+    path = np.full(days, start_value, dtype=float)
+    for i in range(1, 31):
+        path[days - 30 + i - 1] = start_value * (1.0 + change * i / 30.0)
+    return path
+
+
 def test_asi_exactness() -> None:
     raw = make_raw(_alts_four_up_two_down())
     bundle = build_altseason_bundle(raw, raw.params)
@@ -369,3 +437,75 @@ def test_median_basket_neutralizes_single_coin_outlier() -> None:
     # ETH-корзина (один плоский ETH) тоже без искажений
     assert bundle.series.majors_btc_index[-1] == pytest.approx(100.0, abs=1e-6)
     assert bundle.series.eth_btc_index[-1] == pytest.approx(100.0, abs=1e-6)
+
+
+def test_defensive_rotation_when_btc_drops_and_alts_outperform() -> None:
+    """BTC -15% за 30D, альты -5% (обгоняют BTC) -> DEFENSIVE_ROTATION."""
+    days = 200
+    btc = _linear_last30(days, -0.15)
+    alt_paths: list[tuple[str, str, np.ndarray]] = []
+    for i in range(3):
+        alt_paths.append((f"MAJ{i}", "major", _linear_last30(days, -0.05)))
+    for i in range(3):
+        alt_paths.append((f"MID{i}", "mid", _linear_last30(days, -0.05)))
+    raw = make_raw_paths(btc, alt_paths)
+    bundle = build_altseason_bundle(raw, raw.params)
+    assert bundle.asi_30d == pytest.approx(100.0)
+    assert bundle.regime == Regime.DEFENSIVE_ROTATION
+    assert Regime("defensive_rotation") == Regime.DEFENSIVE_ROTATION
+    assert bundle.regime_label == "Защитная ротация (BTC падает)"
+
+
+def test_early_rotation_when_btc_rises_and_alts_lead() -> None:
+    """BTC +2% за 30D, 4 альта +12%, 2 альта -5% -> EARLY_ROTATION (не ALTSEASON)."""
+    days = 200
+    btc = _linear_last30(days, 0.02)
+    alt_paths: list[tuple[str, str, np.ndarray]] = [
+        ("MAJ0", "major", _linear_last30(days, 0.12)),
+        ("MAJ1", "major", _linear_last30(days, 0.12)),
+        ("MAJ2", "major", _linear_last30(days, 0.12)),
+        ("MID0", "mid", _linear_last30(days, 0.12)),
+        ("MID1", "mid", _linear_last30(days, -0.05)),
+        ("MID2", "mid", _linear_last30(days, -0.05)),
+    ]
+    raw = make_raw_paths(btc, alt_paths)
+    bundle = build_altseason_bundle(raw, raw.params)
+    assert bundle.asi_30d is not None
+    assert bundle.asi_30d >= 55.0
+    assert bundle.asi_90d is not None and bundle.asi_90d < 75.0
+    assert bundle.regime == Regime.EARLY_ROTATION
+
+
+def test_defensive_rotation_label_and_color() -> None:
+    from app.services.altseason.models import REGIME_LABELS
+    from app.tools.altseason.format import REGIME_COLORS
+    from app.ui.theme import PALETTE
+
+    assert (
+        REGIME_LABELS[Regime.DEFENSIVE_ROTATION]
+        == "Защитная ротация (BTC падает)"
+    )
+    assert REGIME_COLORS[Regime.DEFENSIVE_ROTATION] == PALETTE["warn"]
+    assert REGIME_COLORS[Regime.DEFENSIVE_ROTATION] != REGIME_COLORS[
+        Regime.EARLY_ROTATION
+    ]
+
+
+def test_exact_multiplicative_alt_btc_returns() -> None:
+    """Альт +100% в USD при BTC -20% -> точная доходность ALT/BTC = +150%."""
+    days = 200
+    btc = np.full(days, 100.0)
+    btc[-1] = 80.0  # -20%
+    alt = np.full(days, 100.0)
+    alt[-1] = 200.0  # +100%
+    raw = make_raw_paths(btc, [("ALPHA", "major", alt)])
+    bundle = build_altseason_bundle(raw, raw.params)
+    row = next(r for r in bundle.rows if r.base_asset == "ALPHA")
+    assert row.ret_7d_usd == pytest.approx(100.0, abs=1e-6)
+    assert row.ret_30d_usd == pytest.approx(100.0, abs=1e-6)
+    assert row.ret_90d_usd == pytest.approx(100.0, abs=1e-6)
+    # Точное: (2.0 / 0.8) - 1 = 1.5 -> 150.0; арифметическая разность дала бы 120.0
+    assert row.ret_7d_btc == pytest.approx(150.0, abs=1e-6)
+    assert row.ret_30d_btc == pytest.approx(150.0, abs=1e-6)
+    assert row.ret_90d_btc == pytest.approx(150.0, abs=1e-6)
+    assert row.ret_30d_btc != pytest.approx(120.0, abs=1.0)

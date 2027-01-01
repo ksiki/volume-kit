@@ -34,6 +34,7 @@ class Regime(str, Enum):
 
     ALTSEASON = "altseason"
     EARLY_ROTATION = "early_rotation"
+    DEFENSIVE_ROTATION = "defensive_rotation"
     BTC_SEASON = "btc_season"
     RISK_OFF_DUMP = "risk_off_dump"
     NEUTRAL_CHOP = "neutral_chop"
@@ -59,6 +60,7 @@ class Quadrant(str, Enum):
 REGIME_LABELS: dict[Regime, str] = {
     Regime.ALTSEASON: "Широкий альтсезон",
     Regime.EARLY_ROTATION: "Ранняя ротация в альты",
+    Regime.DEFENSIVE_ROTATION: "Защитная ротация (BTC падает)",
     Regime.BTC_SEASON: "Биткоин-сезон",
     Regime.RISK_OFF_DUMP: "Risk-off / дамп альтов",
     Regime.NEUTRAL_CHOP: "Нейтральный рынок",

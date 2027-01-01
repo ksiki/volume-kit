@@ -293,6 +293,26 @@ def test_page_initial_sort_indicator_matches_order(qapp, tmp_path) -> None:
     page._refresh_table()
     assert header.sortIndicatorSection() == 0
     assert header.sortIndicatorOrder() == Qt.SortOrder.AscendingOrder
+    # Последняя колонка растягивается: справа нет пустого поля
+    assert header.stretchLastSection() is True
+
+
+def test_defensive_rotation_rendered_in_kpi_and_tooltip(qapp, tmp_path) -> None:
+    from app.services.altseason.models import REGIME_LABELS, Regime
+    from app.tools.altseason.page import AltseasonPage
+
+    config, _path = _make_config(tmp_path)
+    bundle = _make_bundle()
+    bundle.regime = Regime.DEFENSIVE_ROTATION
+    bundle.regime_label = REGIME_LABELS[Regime.DEFENSIVE_ROTATION]
+    bundle.series.regime_series[-1] = Regime.DEFENSIVE_ROTATION.value
+    page = AltseasonPage(bundle.params, config=config)
+    page.apply_bundle(bundle)
+    assert "Защитная ротация (BTC падает)" in page._kpi_regime.text()
+
+    chart = page.chart
+    html = chart._tooltip_html(len(bundle.series.dates_ms) - 1)
+    assert "Защитная ротация (BTC падает)" in html
 
 
 def test_page_status_methods(qapp, tmp_path) -> None:

@@ -404,7 +404,10 @@ class AltseasonPage(QWidget):
         self._table.customContextMenuRequested.connect(self._show_context_menu)
         self._table.cellDoubleClicked.connect(self._on_cell_double_clicked)
         header = self._table.horizontalHeader()
-        header.setStretchLastSection(False)
+        # Последняя колонка (Квадрант) тянется на остаток ширины: справа не
+        # остаётся пустого поля, при этом заголовки метрик не обрезаются
+        # благодаря минимальным ширинам в _fit_columns().
+        header.setStretchLastSection(True)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setMinimumSectionSize(58)
         header.setDefaultSectionSize(88)

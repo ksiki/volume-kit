@@ -115,6 +115,9 @@ def _weights_for_latest(sub_scores: dict[str, float | None]) -> dict[str, float]
     return {key: round(weight / total, 6) for key, weight in available.items()}
 
 
+BTC_DRAWDOWN_30D_GUARD = -0.05  # десятичная доля: -5% за 30 дней
+
+
 def classify_regime_point(
     *,
     asi_90d: float | None,
@@ -124,7 +127,13 @@ def classify_regime_point(
     majors_rs_30d: float | None,
     midcaps_rs_30d: float | None,
 ) -> Regime:
-    """Режим ротации на один день по адаптивным порогам."""
+    """Режим ротации на один день по адаптивным порогам.
+
+    ``btc_ret_30d`` — десятичная доля (``-0.15`` = -15% за 30 дней).
+    При значимой просадке BTC (< -5% за 30D) широкий альтсезон и ранняя
+    ротация запрещены: если при этом альты всё равно обгоняют BTC (breadth
+    высокий, корзины растут), режим помечается как ``DEFENSIVE_ROTATION``.
+    """
     def _f(value: float | None) -> float | None:
         if value is None:
             return None
@@ -140,12 +149,18 @@ def classify_regime_point(
 
     if a30 is not None and btc30 is not None and a30 <= 30.0 and btc30 < 0.0:
         return Regime.RISK_OFF_DUMP
+    btc_drawdown = btc30 is not None and btc30 < BTC_DRAWDOWN_30D_GUARD
+    rotation_lead = (majors is not None and majors > 0.0) or (
+        mids is not None and mids > 0.0
+    )
+    if btc_drawdown:
+        # BTC падает: ALTSEASON/EARLY_ROTATION запрещены, только защитная ротация
+        if a30 is not None and a30 >= 55.0 and rotation_lead:
+            return Regime.DEFENSIVE_ROTATION
+        return Regime.NEUTRAL_CHOP
     if a90 is not None and a30 is not None and a90 >= 75.0 and a30 >= 65.0:
         return Regime.ALTSEASON
-    if a30 is not None and a30 >= 55.0 and (
-        (majors is not None and majors > 0.0)
-        or (mids is not None and mids > 0.0)
-    ):
+    if a30 is not None and a30 >= 55.0 and rotation_lead:
         return Regime.EARLY_ROTATION
     if btc30 is not None and a30 is not None and btc30 > 0.0 and a30 <= 45.0 and (
         (z is not None and z <= 0.0) or a30 <= 35.0
@@ -437,10 +452,18 @@ def _compute_core(market: _Market, params: AltseasonParams) -> _CoreMetrics:
 
     ret: dict[int, pd.DataFrame] = {}
     rel: dict[int, pd.DataFrame] = {}
+    ratio_all = (
+        close[alts].div(close["BTC"], axis=0)
+        if alts
+        else pd.DataFrame(index=close.index, dtype=float)
+    )
     for window in (7, 30, 90):
         ret[window] = close / close.shift(window) - 1.0
         if alts:
-            rel[window] = ret[window][alts].sub(ret[window]["BTC"], axis=0)
+            # Точная парная доходность ALT/BTC: ratio_t / ratio_{t-n} - 1
+            # (эквивалентно (1+ret_alt)/(1+ret_btc) - 1, но без ошибок округления).
+            base = ratio_all.shift(window)
+            rel[window] = ratio_all / base.where(base > 0.0) - 1.0
         else:
             rel[window] = pd.DataFrame(index=close.index, dtype=float)
 
