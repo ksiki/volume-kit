@@ -393,12 +393,31 @@ def _pct_above(ratio: pd.DataFrame, sma: pd.DataFrame, min_valid: int) -> pd.Ser
 
 
 def _basket_index(sub: pd.DataFrame) -> pd.Series:
-    """Индекс равновзвешенной корзины относительных курсов (база 100)."""
+    """Индекс корзины ALT/BTC на цепных медианных дневных доходностях (база 100).
+
+    Медиана по монетам тира нейтрализует одиночные выбросы (например, +1000%
+    у одной монеты) и не даёт ступенчатых скачков при появлении новых листингов
+    (используются доходности, а не уровни). Дни без покрытия дают 0.0 (плоский
+    шаг цепочки); до появления первых валидных данных индекс = NaN.
+    """
     if sub.shape[1] == 0:
         return pd.Series(np.nan, index=sub.index, dtype=float)
     rets = sub.pct_change(fill_method=None)
-    mean_ret = rets.mean(axis=1).fillna(0.0)
-    return (1.0 + mean_ret).cumprod() * 100.0
+    arr = rets.to_numpy(dtype=np.float64, na_value=np.nan)
+    if arr.size == 0:
+        return pd.Series(np.nan, index=sub.index, dtype=float)
+    valid_count = np.isfinite(arr).sum(axis=1)
+    coverage = max(1, math.ceil(0.3 * sub.shape[1]))
+    with _warnings.catch_warnings():
+        _warnings.simplefilter("ignore", RuntimeWarning)
+        median_ret = np.nanmedian(arr, axis=1)
+    ok = valid_count >= coverage
+    daily = np.where(ok, median_ret, 0.0)
+    # Патологический дневной медианный ход (> ±100% за день) обрезаем
+    daily = np.clip(daily, -1.0, 1.0)
+    index = (1.0 + daily).cumprod() * 100.0
+    has_any = valid_count > 0
+    return pd.Series(index, index=sub.index, dtype=float).where(has_any)
 
 
 def _volume_share(btc_qv: pd.Series, alt_qv: pd.Series, window: int) -> pd.Series:
@@ -435,8 +454,9 @@ def _compute_core(market: _Market, params: AltseasonParams) -> _CoreMetrics:
     sma50 = ratio.rolling(50, min_periods=50).mean()
     pct_above_sma20 = _pct_above(ratio, sma20, min_valid)
     pct_above_sma50 = _pct_above(ratio, sma50, min_valid)
-    median_alt_btc_30d = _nan_stat(rel[30], "median", min_valid)
-    mean_alt_btc_30d = _nan_stat(rel[30], "mean", min_valid)
+    # Проценты: десятичные доли относительного хода -> процентные пункты
+    median_alt_btc_30d = 100.0 * _nan_stat(rel[30], "median", min_valid)
+    mean_alt_btc_30d = 100.0 * _nan_stat(rel[30], "mean", min_valid)
 
     nan_series = pd.Series(np.nan, index=close.index, dtype=float)
     btc_spot = market.qv_spot["BTC"]
@@ -785,14 +805,18 @@ def _build_rows(
     volume = _active_volume_matrix(market, basis)
     deriv = raw.deriv
     rows: list[CoinRotationRow] = []
+    def _pct(value: float | None) -> float | None:
+        """Десятичная доходность -> процентные пункты (0.25 -> 25.0)."""
+        return None if value is None else value * 100.0
+
     for base in market.alt_bases:
         coin = market.coins_by_base[base]
-        ret_7d_usd = _last(core.ret[7][base])
-        ret_30d_usd = _last(core.ret[30][base])
-        ret_90d_usd = _last(core.ret[90][base])
-        ret_7d_btc = _last(core.rel[7][base])
-        ret_30d_btc = _last(core.rel[30][base])
-        ret_90d_btc = _last(core.rel[90][base])
+        ret_7d_usd = _pct(_last(core.ret[7][base]))
+        ret_30d_usd = _pct(_last(core.ret[30][base]))
+        ret_90d_usd = _pct(_last(core.ret[90][base]))
+        ret_7d_btc = _pct(_last(core.rel[7][base]))
+        ret_30d_btc = _pct(_last(core.rel[30][base]))
+        ret_90d_btc = _pct(_last(core.rel[90][base]))
 
         ratio_last = _last(core.ratio[base])
         sma20_last = _last(core.sma20[base])
@@ -897,6 +921,19 @@ def _empty_series() -> AltseasonSeries:
 
 def _arr(series: pd.Series, start: int) -> np.ndarray:
     return series.iloc[start:].to_numpy(dtype=np.float64, na_value=np.nan)
+
+
+def _rebase_to_100(values: np.ndarray) -> np.ndarray:
+    """Ребазирует индекс к 100.0 на первом валидном дне отображаемого окна."""
+    out = np.array(values, dtype=np.float64, copy=True)
+    finite = np.isfinite(out)
+    if not finite.any():
+        return out
+    base = float(out[finite][0])
+    if base <= 0.0:
+        return out
+    out[finite] = out[finite] / base * 100.0
+    return out
 
 
 def _sources_label(raw: AltseasonRaw) -> str:
@@ -1005,9 +1042,9 @@ def build_altseason_bundle(
     share_fut_1d_s = _arr(core.btc_vol_share_fut_1d, start)
     zscore_s = _arr(core.alt_vol_share_zscore_60d, start)
     svf_s = _arr(core.spot_vs_fut_vol_ratio, start)
-    eth_s = _arr(core.eth_btc_index, start)
-    majors_s = _arr(core.majors_btc_index, start)
-    midcaps_s = _arr(core.midcaps_btc_index, start)
+    eth_s = _rebase_to_100(_arr(core.eth_btc_index, start))
+    majors_s = _rebase_to_100(_arr(core.majors_btc_index, start))
+    midcaps_s = _rebase_to_100(_arr(core.midcaps_btc_index, start))
     btc_close_s = _arr(core.btc_close, start)
     btc_ret30_s = _arr(core.btc_ret_30d, start)
     majors_rs_s = _arr(core.majors_rs_30d, start)

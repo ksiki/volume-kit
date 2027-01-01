@@ -92,6 +92,25 @@ COL_VOL_ACCEL = 11
 COL_FUNDING = 12
 COL_QUADRANT = 13
 
+# Минимальные ширины колонок: заголовки не должны обрезаться (проверено
+# на 1366x768 и 1920x1080); значение — логические пиксели.
+_COLUMN_MIN_WIDTHS: dict[int, int] = {
+    COL_SYMBOL: 104,
+    COL_TIER: 62,
+    COL_RET_7D: 84,
+    COL_RET_30D: 88,
+    COL_RET_90D: 88,
+    COL_RET_7D_BTC: 86,
+    COL_RET_30D_BTC: 92,
+    COL_RET_90D_BTC: 92,
+    COL_SMA20: 76,
+    COL_SMA50: 76,
+    COL_VOLUME: 106,
+    COL_VOL_ACCEL: 94,
+    COL_FUNDING: 118,
+    COL_QUADRANT: 132,
+}
+
 
 class _NumericItem(QTableWidgetItem):
     """Ячейка с числовой сортировкой; None уходит в конец."""
@@ -104,7 +123,7 @@ class _NumericItem(QTableWidgetItem):
         left = self._sort_value
         right = getattr(other, "_sort_value", None)
         if left is None and right is None:
-            return False
+            return self.text() < other.text()
         if left is None:
             return False
         if right is None:
@@ -134,9 +153,11 @@ class AltseasonPage(QWidget):
         self._bundle: AltseasonBundle | None = None
         self._rows: list[CoinRotationRow] = []
         self._visible_rows: list[CoinRotationRow] = []
+        self._rows_by_symbol: dict[str, CoinRotationRow] = {}
         self._updating = False
         self._page_visible = False
         self._quadrant_filter: Quadrant | None = None
+        self._user_sorted = False
 
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -382,15 +403,22 @@ class AltseasonPage(QWidget):
         self._table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._table.customContextMenuRequested.connect(self._show_context_menu)
         self._table.cellDoubleClicked.connect(self._on_cell_double_clicked)
-        self._table.horizontalHeader().setStretchLastSection(True)
-        self._table.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeMode.Interactive
-        )
-        self._table.horizontalHeader().setDefaultSectionSize(86)
-        self._table.setColumnWidth(COL_SYMBOL, 110)
-        self._table.setColumnWidth(COL_QUADRANT, 120)
+        header = self._table.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setMinimumSectionSize(58)
+        header.setDefaultSectionSize(88)
+        header.setSortIndicator(COL_RET_30D_BTC, Qt.SortOrder.DescendingOrder)
+        header.sectionClicked.connect(self._on_header_clicked)
+        self._table.setColumnWidth(COL_SYMBOL, 104)
+        for column, min_width in _COLUMN_MIN_WIDTHS.items():
+            self._table.setColumnWidth(column, min_width)
         lay.addWidget(self._table, 1)
         return card
+
+    def _on_header_clicked(self, _column: int) -> None:
+        # Пользователь явно выбрал сортировку — сохраняем её между обновлениями.
+        self._user_sorted = True
 
     # ==================== ПАРАМЕТРЫ / СОХРАНЕНИЕ ====================
 
@@ -583,13 +611,33 @@ class AltseasonPage(QWidget):
                 continue
             rows.append(row)
         self._visible_rows = rows
+        self._rows_by_symbol = {row.symbol: row for row in rows}
         table = self._table
+        header = table.horizontalHeader()
+        if self._user_sorted:
+            sort_column = header.sortIndicatorSection()
+            sort_order = header.sortIndicatorOrder()
+        else:
+            # Дефолтный порядок строк = 30D/BTC desc: индикатор должен совпадать
+            sort_column = COL_RET_30D_BTC
+            sort_order = Qt.SortOrder.DescendingOrder
         table.setSortingEnabled(False)
         table.setRowCount(0)
         table.setRowCount(len(rows))
         for index, row in enumerate(rows):
             self._fill_table_row(index, row)
         table.setSortingEnabled(True)
+        table.sortItems(sort_column, sort_order)
+        header.setSortIndicator(sort_column, sort_order)
+        self._fit_columns()
+
+    def _fit_columns(self) -> None:
+        """Ширины колонок по содержимому с учётом минимальных ширин заголовков."""
+        table = self._table
+        table.resizeColumnsToContents()
+        for column, min_width in _COLUMN_MIN_WIDTHS.items():
+            if table.columnWidth(column) < min_width:
+                table.setColumnWidth(column, min_width)
 
     @staticmethod
     def _num_item(
@@ -677,19 +725,26 @@ class AltseasonPage(QWidget):
 
     # ==================== ВЗАИМОДЕЙСТВИЕ ====================
 
+    def _row_for_table_row(self, table_row: int) -> CoinRotationRow | None:
+        """CoinRotationRow для строки таблицы (устойчиво к сортировке)."""
+        item = self._table.item(table_row, COL_SYMBOL)
+        if item is None:
+            return None
+        symbol = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        return self._rows_by_symbol.get(symbol)
+
     def _on_cell_double_clicked(self, row_index: int, _column: int) -> None:
-        if 0 <= row_index < len(self._visible_rows):
-            row = self._visible_rows[row_index]
+        row = self._row_for_table_row(row_index)
+        if row is not None:
             self.symbol_requested.emit(row.symbol)
 
     def _show_context_menu(self, pos) -> None:
         item = self._table.itemAt(pos)
         if item is None:
             return
-        row_index = item.row()
-        if row_index < 0 or row_index >= len(self._visible_rows):
+        row = self._row_for_table_row(item.row())
+        if row is None:
             return
-        row = self._visible_rows[row_index]
         menu = QMenu(self._table)
         action_symbol = menu.addAction(f"Сделать текущим тикером ({row.symbol})")
         action_flow = menu.addAction("Открыть в CVD & OI Flow")

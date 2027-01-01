@@ -298,3 +298,74 @@ def test_bundle_is_deterministic() -> None:
     )
     assert first.regime == second.regime
     assert [r.symbol for r in first.rows] == [r.symbol for r in second.rows]
+
+
+def test_row_returns_are_percentage_points() -> None:
+    """+25% ход цены -> ret_* == 25.0 (процентные пункты) и формат '+25.0%'."""
+    from app.tools.altseason.format import fmt_pct
+
+    days = 200
+    raw = make_raw([("MOVE", "major", 0.0, 1e8, None)], days=days)
+    # Плоская цена, кроме последнего дня: +25% за день
+    frame = raw.spot_klines["MOVEUSDT"]
+    closes = frame["close"].to_numpy(dtype=np.float64).copy()
+    closes[-1] = closes[-2] * 1.25
+    for _name, bucket in (("spot", raw.spot_klines), ("fut", raw.fut_klines)):
+        src = bucket["MOVEUSDT"]
+        fixed = pd.DataFrame(
+            {
+                "open": closes,
+                "high": closes,
+                "low": closes,
+                "close": closes,
+                "quote_volume": src["quote_volume"].to_numpy(dtype=np.float64),
+            },
+            index=src.index,
+        )
+        bucket["MOVEUSDT"] = fixed
+    bundle = build_altseason_bundle(raw, raw.params)
+    row = next(r for r in bundle.rows if r.base_asset == "MOVE")
+    # BTC плоский -> относительный ход совпадает с USD-ходом
+    assert row.ret_7d_usd == pytest.approx(25.0, abs=1e-6)
+    assert row.ret_30d_usd == pytest.approx(25.0, abs=1e-6)
+    assert row.ret_90d_usd == pytest.approx(25.0, abs=1e-6)
+    assert row.ret_7d_btc == pytest.approx(25.0, abs=1e-6)
+    assert row.ret_30d_btc == pytest.approx(25.0, abs=1e-6)
+    assert row.ret_90d_btc == pytest.approx(25.0, abs=1e-6)
+    assert fmt_pct(row.ret_30d_usd) == "+25.0%"
+    assert fmt_pct(row.ret_30d_btc) == "+25.0%"
+
+
+def test_median_basket_neutralizes_single_coin_outlier() -> None:
+    """19 плоских mid-капов + 1 выброс +1000%: индекс ≈100, sub_rs ≈50."""
+    specs: list[tuple[str, str, float, float, int | None]] = [
+        ("ETH", "major", 0.0, 2e8, None)
+    ]
+    for i in range(19):
+        specs.append((f"MID{i}", "mid", 0.0, 2e7, None))
+    specs.append(("MAGMA", "mid", 0.0, 2e7, None))
+    raw = make_raw(specs, days=200)
+    # MAGMA делает +1000% на последнем дне (10x) — одиночный выброс
+    for bucket_key in ("spot_klines", "fut_klines"):
+        bucket = getattr(raw, bucket_key)
+        frame = bucket["MAGMAUSDT"]
+        closes = frame["close"].to_numpy(dtype=np.float64).copy()
+        closes[-1] = closes[-2] * 11.0
+        bucket["MAGMAUSDT"] = pd.DataFrame(
+            {
+                "open": closes,
+                "high": closes,
+                "low": closes,
+                "close": closes,
+                "quote_volume": frame["quote_volume"].to_numpy(dtype=np.float64),
+            },
+            index=frame.index,
+        )
+    bundle = build_altseason_bundle(raw, raw.params)
+    # Арифметическое среднее дало бы ~+50% за день на последнем шаге (и ~1000% в индексе уровней)
+    assert bundle.series.midcaps_btc_index[-1] == pytest.approx(100.0, abs=1.0)
+    assert bundle.sub_scores["rs"] is not None
+    assert bundle.sub_scores["rs"] == pytest.approx(50.0, abs=2.0)
+    # ETH-корзина (один плоский ETH) тоже без искажений
+    assert bundle.series.majors_btc_index[-1] == pytest.approx(100.0, abs=1e-6)
+    assert bundle.series.eth_btc_index[-1] == pytest.approx(100.0, abs=1e-6)

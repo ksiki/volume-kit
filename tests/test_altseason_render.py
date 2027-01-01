@@ -221,7 +221,9 @@ def test_page_search_and_quadrant_filters(qapp, tmp_path) -> None:
 
 
 def test_page_double_click_emits_symbol(qapp, tmp_path) -> None:
-    from app.tools.altseason.page import AltseasonPage
+    from PySide6.QtCore import Qt
+
+    from app.tools.altseason.page import COL_SYMBOL, AltseasonPage
 
     config, _path = _make_config(tmp_path)
     bundle = _make_bundle()
@@ -230,7 +232,9 @@ def test_page_double_click_emits_symbol(qapp, tmp_path) -> None:
     page.symbol_requested.connect(received.append)
     page.apply_bundle(bundle)
     page._on_cell_double_clicked(0, 0)
-    assert received == [page._visible_rows[0].symbol]
+    first_item = page._table.item(0, COL_SYMBOL)
+    expected = str(first_item.data(Qt.ItemDataRole.UserRole))
+    assert received == [expected]
 
 
 def test_page_combo_change_emits_params_and_saves_state(
@@ -258,6 +262,37 @@ def test_page_combo_change_emits_params_and_saves_state(
     assert on_disk["ALTSEASON_UNIVERSE_SIZE"] == 100
     assert config.current.altseason_universe_size == 100
     assert on_disk["SYMBOL"] == "BTCUSDT"
+
+
+def test_page_initial_sort_indicator_matches_order(qapp, tmp_path) -> None:
+    from PySide6.QtCore import Qt
+
+    from app.tools.altseason.page import COL_RET_30D_BTC, AltseasonPage
+
+    config, _path = _make_config(tmp_path)
+    bundle = _make_bundle()
+    page = AltseasonPage(bundle.params, config=config)
+    page.apply_bundle(bundle)
+    header = page._table.horizontalHeader()
+    assert header.sortIndicatorSection() == COL_RET_30D_BTC
+    assert header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+
+    values: list[float] = []
+    for row_index in range(page._table.rowCount()):
+        item = page._table.item(row_index, COL_RET_30D_BTC)
+        assert item is not None
+        sort_value = getattr(item, "_sort_value", None)
+        if sort_value is not None:
+            values.append(float(sort_value))
+    assert values == sorted(values, reverse=True)
+
+    # Пользовательская сортировка сохраняется между обновлениями таблицы
+    page._user_sorted = True
+    page._table.sortItems(0, Qt.SortOrder.AscendingOrder)
+    header.setSortIndicator(0, Qt.SortOrder.AscendingOrder)
+    page._refresh_table()
+    assert header.sortIndicatorSection() == 0
+    assert header.sortIndicatorOrder() == Qt.SortOrder.AscendingOrder
 
 
 def test_page_status_methods(qapp, tmp_path) -> None:

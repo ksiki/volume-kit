@@ -38,7 +38,7 @@ class AltseasonTool(BaseTool):
 
     tool_id = "altseason"
     title = "Altseason Detector"
-    nav_label = "◈  Альтсезон"
+    nav_label = "◈  Altseason"
     nav_group = "ИНСТРУМЕНТЫ"
     order = 19
 
@@ -172,7 +172,7 @@ class AltseasonTool(BaseTool):
             bundle.params.window_days,
             bundle.composite_score,
             bundle.regime_label,
-            extra={"tool": "Альтсезон"},
+            extra={"tool": "Altseason"},
         )
 
     def _on_failed(self, _mode: str, message: str) -> None:
@@ -279,7 +279,7 @@ class AltseasonTool(BaseTool):
         self._refresh_pending = False
         worker = self._worker
         self._worker = None
-        shutdown_worker(worker, max(0.05, float(timeout)), label="Альтсезон")
+        shutdown_worker(worker, max(0.05, float(timeout)), label="Altseason")
         self._raw_cache = None
         try:
             close_thread_connection()

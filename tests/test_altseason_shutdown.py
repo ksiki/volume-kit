@@ -120,7 +120,7 @@ def test_registry_contains_altseason() -> None:
     assert cls.tool_id == "altseason"
     assert cls.order == 19
     assert cls.nav_group == "ИНСТРУМЕНТЫ"
-    assert cls.nav_label == "◈  Альтсезон"
+    assert cls.nav_label == "◈  Altseason"
     ordered = [c.tool_id for c in registry.classes()]
     assert ordered.index("cvd_oi_flow") < ordered.index("altseason")
     assert ordered.index("altseason") < ordered.index("liq_heatmap")

@@ -74,7 +74,7 @@ class AltseasonWorker(QThread):
                 except Exception:  # снимок из кэша не критичен
                     log.exception(
                         "Не удалось прочитать кэш Altseason",
-                        extra={"tool": "Альтсезон"},
+                        extra={"tool": "Altseason"},
                     )
                     cached_raw = None
             if cached_raw is not None and not self._is_cancelled():
@@ -86,7 +86,7 @@ class AltseasonWorker(QThread):
                 except Exception:
                     log.exception(
                         "Не удалось собрать bundle из кэша Altseason",
-                        extra={"tool": "Альтсезон"},
+                        extra={"tool": "Altseason"},
                     )
                 if cached_bundle is not None:
                     self.cached_ready.emit(cached_bundle, cached_raw)
@@ -102,13 +102,13 @@ class AltseasonWorker(QThread):
             log.info(
                 "Загрузка Altseason (%s) отменена",
                 self._mode,
-                extra={"tool": "Альтсезон"},
+                extra={"tool": "Altseason"},
             )
         except Exception as exc:
             log.exception(
                 "Ошибка Altseason (%s)",
                 self._mode,
-                extra={"tool": "Альтсезон"},
+                extra={"tool": "Altseason"},
             )
             del exc
             if not self._is_cancelled():
