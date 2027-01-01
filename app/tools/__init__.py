@@ -9,6 +9,7 @@ def register_builtin_tools() -> ToolRegistry:
     Явные импорты (вместо автообнаружения через pkgutil) гарантируют регистрацию
     и в обычном режиме, и в сборке PyInstaller / frozen.
     """
+    from app.tools.altseason import AltseasonTool  # noqa: F401
     from app.tools.calibrator import CalibratorTool  # noqa: F401
     from app.tools.cvd_oi_flow import CvdOiFlowTool  # noqa: F401
     from app.tools.settings import SettingsTool  # noqa: F401

@@ -106,7 +106,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Веб-инструменты Coinglass: дополнительные query-параметры ссылки
     "LIQ_HEATMAP_QUERY": "",
     "OB_HEATMAP_QUERY": "",
+    # Altseason Detector & Market Rotation Analyzer
+    "ALTSEASON_UNIVERSE_SIZE": 50,  # 30 | 50 | 75 | 100
+    "ALTSEASON_WINDOW_DAYS": 180,   # 90 | 180 | 365
+    "ALTSEASON_VOLUME_BASIS": "both",  # spot | fut | both
 }
+
+ALTSEASON_UNIVERSE_SIZES: tuple[int, ...] = (30, 50, 75, 100)
+ALTSEASON_WINDOW_DAYS_ALLOWED: tuple[int, ...] = (90, 180, 365)
+ALTSEASON_VOLUME_BASES: tuple[str, ...] = ("spot", "fut", "both")
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -138,7 +146,9 @@ def _load_or_create_config(config_path: Path) -> dict[str, Any]:
         ) from exc
 
     if not isinstance(user_data, dict):
-        raise RuntimeError(f"Файл {config_path} должен содержать JSON-объект {{...}}")
+        raise RuntimeError(  # noqa: TRY004 - сохраняем RuntimeError для совместимости
+            f"Файл {config_path} должен содержать JSON-объект {{...}}"
+        )
 
     # Подмешиваем недостающие ключи из дефолтов (защита при обновлениях или случайном удалении поля)
     merged = copy.deepcopy(DEFAULT_CONFIG)
@@ -230,6 +240,23 @@ def _parse_positive_float(raw: Any, default: float, *, minimum: float) -> float:
     if not math.isfinite(number) or number < minimum:
         return default
     return number
+
+
+def _parse_choice_int(raw: Any, *, default: int, allowed: tuple[int, ...]) -> int:
+    """Целое из фиксированного набора; мусор/недопустимое значение -> default."""
+    try:
+        number = int(float(raw))
+    except (TypeError, ValueError):
+        return default
+    return number if number in allowed else default
+
+
+def _sanitize_volume_basis(raw: Any) -> str:
+    """ALTSEASON_VOLUME_BASIS: spot|fut|both; неизвестное -> дефолт."""
+    candidate = str(raw).strip().lower()
+    if candidate in ALTSEASON_VOLUME_BASES:
+        return candidate
+    return str(DEFAULT_CONFIG["ALTSEASON_VOLUME_BASIS"])
 
 
 def _parse_scale_rules(raw: list[list[Any]]) -> list[tuple[float, int]]:
@@ -379,6 +406,20 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
     if cvd_oi_unit not in ("coin", "usd"):
         raise ValueError("CVD_OI_UNIT должен быть 'coin' или 'usd'")
 
+    altseason_universe_size = _parse_choice_int(
+        merged.get("ALTSEASON_UNIVERSE_SIZE"),
+        default=int(DEFAULT_CONFIG["ALTSEASON_UNIVERSE_SIZE"]),
+        allowed=ALTSEASON_UNIVERSE_SIZES,
+    )
+    altseason_window_days = _parse_choice_int(
+        merged.get("ALTSEASON_WINDOW_DAYS"),
+        default=int(DEFAULT_CONFIG["ALTSEASON_WINDOW_DAYS"]),
+        allowed=ALTSEASON_WINDOW_DAYS_ALLOWED,
+    )
+    altseason_volume_basis = _sanitize_volume_basis(
+        merged.get("ALTSEASON_VOLUME_BASIS", DEFAULT_CONFIG["ALTSEASON_VOLUME_BASIS"])
+    )
+
     return {
         "SYMBOL": symbol,
         "WATCHLIST_SYMBOLS": watchlist,
@@ -429,6 +470,9 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
         "CVD_PANEL_WEIGHTS": _parse_panel_weights(merged.get("CVD_PANEL_WEIGHTS")),
         "LIQ_HEATMAP_QUERY": _normalize_query(merged["LIQ_HEATMAP_QUERY"]),
         "OB_HEATMAP_QUERY": _normalize_query(merged["OB_HEATMAP_QUERY"]),
+        "ALTSEASON_UNIVERSE_SIZE": altseason_universe_size,
+        "ALTSEASON_WINDOW_DAYS": altseason_window_days,
+        "ALTSEASON_VOLUME_BASIS": altseason_volume_basis,
     }
 
 
@@ -484,6 +528,9 @@ class AppSettings:
     cvd_show_absorption: bool
     cvd_live_enabled: bool
     cvd_panel_weights: dict[str, float]
+    altseason_universe_size: int
+    altseason_window_days: int
+    altseason_volume_basis: str
     raw: dict[str, Any]
 
     @classmethod
@@ -565,6 +612,19 @@ class AppSettings:
             cvd_live_enabled=bool(merged["CVD_LIVE_ENABLED"]),
             cvd_panel_weights=_parse_panel_weights(
                 merged.get("CVD_PANEL_WEIGHTS")
+            ),
+            altseason_universe_size=_parse_choice_int(
+                merged.get("ALTSEASON_UNIVERSE_SIZE"),
+                default=int(DEFAULT_CONFIG["ALTSEASON_UNIVERSE_SIZE"]),
+                allowed=ALTSEASON_UNIVERSE_SIZES,
+            ),
+            altseason_window_days=_parse_choice_int(
+                merged.get("ALTSEASON_WINDOW_DAYS"),
+                default=int(DEFAULT_CONFIG["ALTSEASON_WINDOW_DAYS"]),
+                allowed=ALTSEASON_WINDOW_DAYS_ALLOWED,
+            ),
+            altseason_volume_basis=_sanitize_volume_basis(
+                merged.get("ALTSEASON_VOLUME_BASIS", DEFAULT_CONFIG["ALTSEASON_VOLUME_BASIS"])
             ),
             raw=merged,
         )
