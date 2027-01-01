@@ -97,13 +97,36 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
     width: 0px;
 }}
 
-QToolTip {{
+/* Тёмная плашка тултипа: цвет текста и фона продублирован в QPalette
+   (app/bootstrap.py::_apply_light_appearance) — Qt6 QTipLabel должен видеть
+   одинаковую контрастную пару в обоих источниках стиля.
+   Второй селектор — страховка по фактическому objectName() QTipLabel
+   ("qtooltip_label"): ID-селектор гарантированно перекрывает типовые
+   правила QWidget с цветом текста из этого же stylesheet. */
+QToolTip,
+QLabel#qtooltip_label {{
     background-color: #0F172A;
     color: #F8FAFC;
-    border: 1px solid #1E293B;
+    border: 1px solid #334155;
     border-radius: 6px;
     padding: 5px 8px;
     font-size: 12px;
+}}
+
+/* ==================== ALTSEASON ==================== */
+/* Inline setStyleSheet на виджетах с тултипом запрещён: Qt6 делает QTipLabel
+   потомком виджета под курсором, и локальные `color:`/`background:`
+   наследуются плашкой тултипа (тёмный текст на тёмном фоне).
+   Поэтому стили KPI-карточек и заголовков живут только здесь, по objectName. */
+QLabel#AltKpiValue {{
+    color: {PALETTE["text"]};
+    font-size: 12px;
+}}
+
+QLabel#AltCardTitle {{
+    font-size: 13px;
+    font-weight: 700;
+    color: {PALETTE["text"]};
 }}
 
 /* ==================== БОКОВАЯ ПАНЕЛЬ ==================== */

@@ -77,12 +77,16 @@ class AltseasonChart(QWidget):
         tooltip_lay = QVBoxLayout(self._tooltip)
         tooltip_lay.setContentsMargins(10, 8, 10, 8)
         self._tooltip_label = QLabel("")
+        # Скоупленный стиль: нескоупленный color утёк бы в QTipLabel,
+        # создаваемый Qt6 как потомок виджета под курсором.
+        self._tooltip_label.setObjectName("AltChartTooltipLabel")
         self._tooltip_label.setTextFormat(Qt.TextFormat.RichText)
         self._tooltip_label.setWordWrap(True)
         self._tooltip_label.setMaximumWidth(360)
         self._tooltip_label.setStyleSheet(
-            f"color: #F8FAFC; font-family: '{FONT_FAMILY_MONO}', Consolas, monospace;"
-            " font-size: 11.5px; background: transparent;"
+            f"QLabel#AltChartTooltipLabel {{ color: #F8FAFC;"
+            f" font-family: '{FONT_FAMILY_MONO}', Consolas, monospace;"
+            " font-size: 11.5px; background: transparent; }"
         )
         tooltip_lay.addWidget(self._tooltip_label)
         self._tooltip.hide()

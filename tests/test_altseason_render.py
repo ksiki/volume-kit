@@ -315,6 +315,348 @@ def test_defensive_rotation_rendered_in_kpi_and_tooltip(qapp, tmp_path) -> None:
     assert "Защитная ротация (BTC падает)" in html
 
 
+def test_legend_button_opens_single_reused_dialog(qapp, tmp_path) -> None:
+    from PySide6.QtWidgets import QLabel
+
+    from app.tools.altseason.legend import AltseasonLegendDialog
+    from app.tools.altseason.page import AltseasonPage
+
+    config, _path = _make_config(tmp_path)
+    page = AltseasonPage(AltseasonParams(), config=config)
+
+    button = page._legend_btn
+    assert button.text() == "? Легенда"
+    assert button.objectName() == "SecondaryBtn"
+    assert button.toolTip().strip()
+
+    button.click()
+    dialog = page._legend_dialog
+    assert isinstance(dialog, AltseasonLegendDialog)
+    assert dialog.isModal() is False
+    assert dialog.isVisible()
+
+    tabs = dialog._tabs
+    assert tabs.count() == 4
+    titles = [tabs.tabText(i) for i in range(tabs.count())]
+    assert titles == [
+        "Как читать (30 сек)",
+        "Карточки и настройки",
+        "Графики",
+        "Таблица монет",
+    ]
+    for index in range(tabs.count()):
+        tab_widget = tabs.widget(index)
+        texts = [
+            lbl.text().strip()
+            for lbl in tab_widget.findChildren(QLabel)
+            if lbl.text().strip()
+        ]
+        assert texts, f"вкладка без текста: {titles[index]}"
+        assert len(" ".join(texts)) > 200
+    # На вкладках присутствуют ключевые метрики и новые режимы
+    quick_text = " ".join(
+        lbl.text() for lbl in tabs.widget(0).findChildren(QLabel)
+    )
+    assert "Защитная ротация (BTC падает)" in quick_text
+    cards_text = " ".join(
+        lbl.text() for lbl in tabs.widget(1).findChildren(QLabel)
+    )
+    assert "Spread APR" in cards_text
+    assert "Stablecoins 30D" in cards_text
+    table_text = " ".join(
+        lbl.text() for lbl in tabs.widget(3).findChildren(QLabel)
+    )
+    assert "Набирает силу" in table_text
+    assert "CVD &amp; OI Flow" in table_text
+
+    # Повторный клик переиспользует тот же экземпляр диалога
+    button.click()
+    assert page._legend_dialog is dialog
+
+    # Очистка страницы закрывает открытую легенду
+    page.stop_timers()
+    assert not dialog.isVisible()
+
+
+def test_tooltips_present_for_toolbar_kpi_headers(qapp, tmp_path) -> None:
+    from PySide6.QtWidgets import QWidget
+
+    from app.tools.altseason.legend import (
+        KPI_TOOLTIPS,
+        TABLE_HEADER_TOOLTIPS,
+        TOOLBAR_TOOLTIPS,
+    )
+    from app.tools.altseason.page import AltseasonPage
+
+    assert set(TOOLBAR_TOOLTIPS) == {"universe", "window", "basis"}
+    assert all(text.strip() for text in TOOLBAR_TOOLTIPS.values())
+    assert set(KPI_TOOLTIPS) == {"score", "breadth", "volume", "macro", "deriv"}
+    assert all(text.strip() for text in KPI_TOOLTIPS.values())
+    assert all(text.strip() for text in TABLE_HEADER_TOOLTIPS.values())
+
+    config, _path = _make_config(tmp_path)
+    bundle = _make_bundle()
+    page = AltseasonPage(bundle.params, config=config)
+    page.apply_bundle(bundle)
+
+    assert page._universe_combo.toolTip() == TOOLBAR_TOOLTIPS["universe"]
+    assert page._window_combo.toolTip() == TOOLBAR_TOOLTIPS["window"]
+    assert page._basis_combo.toolTip() == TOOLBAR_TOOLTIPS["basis"]
+
+    assert set(page._kpi_cards) == set(KPI_TOOLTIPS)
+    for key, tooltip in KPI_TOOLTIPS.items():
+        card = page._kpi_cards[key]
+        assert card.toolTip() == tooltip
+        # Дочерние подписи карточки не показывают пустой/чужой тултип
+        for child in card.findChildren(QWidget):
+            if child.toolTip():
+                assert child.toolTip() == tooltip
+
+    table = page._table
+    for column in range(table.columnCount()):
+        item = table.horizontalHeaderItem(column)
+        assert item is not None
+        assert item.text() in TABLE_HEADER_TOOLTIPS
+        assert item.toolTip().strip()
+
+    # Подсказки заголовков сохраняются после повторного обновления таблицы
+    page.apply_bundle(_make_bundle())
+    for column in range(table.columnCount()):
+        item = table.horizontalHeaderItem(column)
+        assert item is not None
+        assert item.toolTip() == TABLE_HEADER_TOOLTIPS[item.text()]
+
+
+def _visible_tooltip_label():
+    """Находит показанный внутренний QTipLabel (Qt6 отдаёт его как QLabel)."""
+    from PySide6.QtWidgets import QApplication, QLabel
+
+    app = QApplication.instance()
+    assert app is not None
+    for _ in range(5):
+        app.processEvents()
+        for widget in QApplication.topLevelWidgets():
+            if isinstance(widget, QLabel) and widget.isVisible():
+                return widget
+    return None
+
+
+def _image_luminance_stats(image) -> dict[str, float]:
+    """Количество уникальных цветов и диапазон яркости пикселей QImage."""
+    from PySide6.QtGui import QImage
+
+    rgba = image.convertToFormat(QImage.Format.Format_RGBA8888)
+    width, height = rgba.width(), rgba.height()
+    stride = rgba.bytesPerLine()
+    raw = np.frombuffer(rgba.constBits(), dtype=np.uint8, count=stride * height)
+    pixels = raw.reshape(height, stride)[:, : width * 4].reshape(height, width, 4)
+    rgb = pixels[:, :, :3].astype(np.int32)
+    luma = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
+    packed = (rgb[:, :, 0] << 16) | (rgb[:, :, 1] << 8) | rgb[:, :, 2]
+    return {
+        "unique": float(len(np.unique(packed))),
+        "min": float(luma.min()),
+        "max": float(luma.max()),
+    }
+
+
+def test_light_appearance_tooltip_palette_contrast(qapp) -> None:
+    """QPalette тултипа совпадает с тёмным QSS (иначе текст сливается с фоном)."""
+    from PySide6.QtGui import QPalette
+
+    from app.bootstrap import _apply_light_appearance
+
+    previous = qapp.palette()
+    try:
+        _apply_light_appearance(qapp)
+        palette = qapp.palette()
+        base = palette.color(QPalette.ColorRole.ToolTipBase)
+        text = palette.color(QPalette.ColorRole.ToolTipText)
+        assert base.name().upper() == "#0F172A"
+        assert text.name().upper() == "#F8FAFC"
+
+        def _luma(color) -> float:
+            return (
+                0.299 * color.red() + 0.587 * color.green() + 0.114 * color.blue()
+            )
+
+        # Текст должен быть резко светлее фона (не «тёмный на тёмном»)
+        assert _luma(text) - _luma(base) > 150.0
+    finally:
+        qapp.setPalette(previous)
+
+
+def test_all_tooltips_are_compact_plain_text() -> None:
+    """Тултипы — чистый компактный текст без HTML и длинных строк."""
+    from app.tools.altseason.legend import (
+        KPI_TOOLTIPS,
+        TABLE_HEADER_TOOLTIPS,
+        TOOLBAR_TOOLTIPS,
+        TOOLTIP_LINE_WIDTH,
+    )
+
+    tooltips = [
+        *TOOLBAR_TOOLTIPS.values(),
+        *KPI_TOOLTIPS.values(),
+        *TABLE_HEADER_TOOLTIPS.values(),
+    ]
+    assert tooltips
+    for text in tooltips:
+        assert text.strip()
+        assert max(len(line) for line in text.splitlines()) <= TOOLTIP_LINE_WIDTH
+        for tag in ("<div", "<span", "<b>", "<br", "<p"):
+            assert tag not in text
+
+
+def test_all_tooltips_render_with_visible_contrast(qapp) -> None:
+    """Реальный QTipLabel рисуется в QImage с контрастным текстом на фоне."""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QToolTip
+
+    from app.bootstrap import _apply_light_appearance
+    from app.tools.altseason.legend import (
+        KPI_TOOLTIPS,
+        TABLE_HEADER_TOOLTIPS,
+        TOOLBAR_TOOLTIPS,
+    )
+    from app.ui.theme import APP_STYLESHEET
+
+    tooltips = {
+        **{f"toolbar:{key}": text for key, text in TOOLBAR_TOOLTIPS.items()},
+        **{f"kpi:{key}": text for key, text in KPI_TOOLTIPS.items()},
+        **{f"table:{key}": text for key, text in TABLE_HEADER_TOOLTIPS.items()},
+    }
+    previous_stylesheet = qapp.styleSheet()
+    previous_palette = qapp.palette()
+    try:
+        _apply_light_appearance(qapp)
+        qapp.setStyleSheet(APP_STYLESHEET)
+        for _ in range(5):
+            qapp.processEvents()
+        for name, text in tooltips.items():
+            label = None
+            for _attempt in range(3):
+                QToolTip.showText(QPoint(40, 40), text)
+                label = _visible_tooltip_label()
+                if label is not None:
+                    break
+            assert label is not None, f"QTipLabel не показан для {name}"
+            assert label.width() <= 640, f"тултип слишком широкий: {name}"
+            image = QImage(label.size(), QImage.Format.Format_ARGB32)
+            image.fill(Qt.GlobalColor.white)
+            label.render(image)
+            stats = _image_luminance_stats(image)
+            # Фон тёмный (#0F172A), текст светлый (#F8FAFC), есть антиалиасинг
+            assert stats["min"] <= 60.0, f"нет тёмного фона: {name}"
+            assert stats["max"] >= 180.0, f"текст не виден (нет светлых пикселей): {name}"
+            assert stats["unique"] >= 4.0, f"плашка однотонная: {name}"
+            QToolTip.hideText()
+            qapp.processEvents()
+    finally:
+        QToolTip.hideText()
+        qapp.processEvents()
+        qapp.setStyleSheet(previous_stylesheet)
+        qapp.setPalette(previous_palette)
+
+
+def _tooltip_targets(page) -> list[tuple[str, str, object]]:
+    """Все виджеты страницы с тултипом: KPI-карточки, их QLabel, тулбар, шапка."""
+    from PySide6.QtWidgets import QLabel
+
+    targets: list[tuple[str, str, object]] = []
+    for key, card in page._kpi_cards.items():
+        targets.append((f"kpi-card:{key}", card.toolTip(), card))
+        for index, child in enumerate(card.findChildren(QLabel)):
+            if child.toolTip():
+                targets.append((f"kpi-label:{key}:{index}", child.toolTip(), child))
+    for name, widget in (
+        ("toolbar-universe", page._universe_combo),
+        ("toolbar-window", page._window_combo),
+        ("toolbar-basis", page._basis_combo),
+        ("toolbar-refresh", page._refresh_btn),
+        ("toolbar-legend", page._legend_btn),
+    ):
+        targets.append((name, widget.toolTip(), widget))
+    toolbar = page._universe_combo.parentWidget()
+    for label in toolbar.findChildren(QLabel):
+        if label.toolTip():
+            targets.append((f"toolbar-label:{label.text()}", label.toolTip(), label))
+    header = page._table.horizontalHeader()
+    for column in range(page._table.columnCount()):
+        item = page._table.horizontalHeaderItem(column)
+        assert item is not None
+        # Qt показывает тултип ячейки от viewport() шапки
+        targets.append((f"table-header:{item.text()}", item.toolTip(), header.viewport()))
+    return targets
+
+
+def test_parented_tooltips_render_with_visible_contrast(qapp, tmp_path) -> None:
+    """QTipLabel с родителем-w (реальный виджет) не наследует тёмный `color`.
+
+    На Windows Qt6 создаёт QTipLabel как потомка виджета под курсором, поэтому
+    любой нескоупленный inline-setStyleSheet с `color:` на этом виджете (или
+    селектор-потомок в APP_STYLESHEET) перекрывает QToolTip и делает текст
+    невидимым на тёмном фоне.
+    """
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QToolTip
+
+    from app.bootstrap import _apply_light_appearance
+    from app.tools.altseason.page import AltseasonPage
+    from app.ui.theme import APP_STYLESHEET
+
+    config, _path = _make_config(tmp_path)
+    bundle = _make_bundle()
+    page = AltseasonPage(bundle.params, config=config)
+    page.apply_bundle(bundle)
+    page.resize(1280, 720)
+    page.show()
+    qapp.processEvents()
+
+    targets = _tooltip_targets(page)
+    assert len([t for t in targets if t[0].startswith("kpi-card:")]) == 5
+    assert [t for t in targets if t[0].startswith("kpi-label:")]
+    assert len([t for t in targets if t[0].startswith("table-header:")]) == 14
+    assert len([t for t in targets if t[0].startswith("toolbar-")]) >= 6
+
+    previous_stylesheet = qapp.styleSheet()
+    previous_palette = qapp.palette()
+    try:
+        _apply_light_appearance(qapp)
+        qapp.setStyleSheet(APP_STYLESHEET)
+        qapp.processEvents()
+        for name, text, widget in targets:
+            assert text.strip(), f"пустой тултип: {name}"
+            label = None
+            for _attempt in range(3):
+                QToolTip.showText(QPoint(40, 40), text, widget)
+                label = _visible_tooltip_label()
+                if label is not None:
+                    break
+            assert label is not None, f"QTipLabel не показан для {name}"
+            image = QImage(label.size(), QImage.Format.Format_ARGB32)
+            image.fill(Qt.GlobalColor.white)
+            label.render(image)
+            stats = _image_luminance_stats(image)
+            # Фон тёмный (#0F172A), текст светлый (#F8FAFC): текст обязан быть виден
+            assert stats["min"] <= 60.0, f"нет тёмного фона: {name}"
+            assert stats["max"] >= 180.0, (
+                f"текст сливается с фоном для {name}: luma={stats}"
+            )
+            assert stats["unique"] >= 4.0, f"плашка однотонная: {name}"
+            QToolTip.hideText()
+            qapp.processEvents()
+    finally:
+        QToolTip.hideText()
+        qapp.processEvents()
+        page.stop_timers()
+        page.close()
+        qapp.setStyleSheet(previous_stylesheet)
+        qapp.setPalette(previous_palette)
+
+
 def test_page_status_methods(qapp, tmp_path) -> None:
     from app.tools.altseason.page import AltseasonPage
 

@@ -41,8 +41,12 @@ def _apply_light_appearance(app: QApplication) -> None:
     palette.setColor(QPalette.ColorRole.WindowText, text)
     palette.setColor(QPalette.ColorRole.Base, white)
     palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#F1F5F9"))
-    palette.setColor(QPalette.ColorRole.ToolTipBase, white)
-    palette.setColor(QPalette.ColorRole.ToolTipText, text)
+    # Тултипы в APP_STYLESHEET тёмные (QToolTip: фон #0F172A, текст #F8FAFC).
+    # Палитра обязана совпадать с этим стилем: иначе на Windows / Qt6
+    # QTipLabel в rich-text и палитровом пути рисует текст цветом ToolTipText
+    # (#0F172A) на таком же тёмном фоне — текст становится невидимым.
+    palette.setColor(QPalette.ColorRole.ToolTipBase, QColor("#0F172A"))
+    palette.setColor(QPalette.ColorRole.ToolTipText, QColor("#F8FAFC"))
     palette.setColor(QPalette.ColorRole.Text, text)
     palette.setColor(QPalette.ColorRole.Button, white)
     palette.setColor(QPalette.ColorRole.ButtonText, text)

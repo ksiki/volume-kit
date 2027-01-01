@@ -46,6 +46,12 @@ from app.tools.altseason.format import (
     fmt_score_detailed,
     fmt_usd_compact,
 )
+from app.tools.altseason.legend import (
+    KPI_TOOLTIPS,
+    TABLE_HEADER_TOOLTIPS,
+    TOOLBAR_TOOLTIPS,
+    AltseasonLegendDialog,
+)
 from app.ui.theme import PALETTE
 from app.ui.widgets import prepare_combo_box, repolish
 
@@ -158,6 +164,8 @@ class AltseasonPage(QWidget):
         self._page_visible = False
         self._quadrant_filter: Quadrant | None = None
         self._user_sorted = False
+        self._legend_dialog: AltseasonLegendDialog | None = None
+        self._kpi_cards: dict[str, QFrame] = {}
 
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -216,9 +224,10 @@ class AltseasonPage(QWidget):
 
         lbl_universe = QLabel("Универсум")
         lbl_universe.setObjectName("OiToolbarLabel")
+        lbl_universe.setToolTip(TOOLBAR_TOOLTIPS["universe"])
         layout.addWidget(lbl_universe)
         self._universe_combo = self._make_combo(_UNIVERSE_ITEMS)
-        self._universe_combo.setToolTip("Размер альт-корзины (без BTC)")
+        self._universe_combo.setToolTip(TOOLBAR_TOOLTIPS["universe"])
         self._universe_combo.currentIndexChanged.connect(self._on_combo_changed)
         layout.addWidget(self._universe_combo)
 
@@ -230,9 +239,10 @@ class AltseasonPage(QWidget):
 
         lbl_window = QLabel("Окно")
         lbl_window.setObjectName("OiToolbarLabel")
+        lbl_window.setToolTip(TOOLBAR_TOOLTIPS["window"])
         layout.addWidget(lbl_window)
         self._window_combo = self._make_combo(_WINDOW_ITEMS)
-        self._window_combo.setToolTip("Глубина истории для графика и метрик")
+        self._window_combo.setToolTip(TOOLBAR_TOOLTIPS["window"])
         self._window_combo.currentIndexChanged.connect(self._on_combo_changed)
         layout.addWidget(self._window_combo)
 
@@ -244,11 +254,10 @@ class AltseasonPage(QWidget):
 
         lbl_basis = QLabel("Объём")
         lbl_basis.setObjectName("OiToolbarLabel")
+        lbl_basis.setToolTip(TOOLBAR_TOOLTIPS["basis"])
         layout.addWidget(lbl_basis)
         self._basis_combo = self._make_combo(_BASIS_ITEMS)
-        self._basis_combo.setToolTip(
-            "База объёма для BTC Volume Share: спот, фьючерсы или оба (50/50)"
-        )
+        self._basis_combo.setToolTip(TOOLBAR_TOOLTIPS["basis"])
         self._basis_combo.currentIndexChanged.connect(self._on_combo_changed)
         layout.addWidget(self._basis_combo)
 
@@ -270,27 +279,69 @@ class AltseasonPage(QWidget):
         )
         self._refresh_btn.clicked.connect(self._on_refresh_clicked)
         layout.addWidget(self._refresh_btn)
+
+        self._legend_btn = QPushButton("? Легенда")
+        self._legend_btn.setObjectName("SecondaryBtn")
+        self._legend_btn.setFixedHeight(28)
+        self._legend_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._legend_btn.setToolTip(
+            "Открыть шпаргалку по всем метрикам и графикам"
+        )
+        self._legend_btn.clicked.connect(self._open_legend)
+        layout.addWidget(self._legend_btn)
         return bar
 
     def _on_refresh_clicked(self) -> None:
         # Ручной запуск всегда обновляет деривативы (игнорирует 5-мин TTL).
         self.refresh_requested.emit()
 
+    # ==================== ЛЕГЕНДА ====================
+
+    def _open_legend(self) -> None:
+        """Открывает одну переиспользуемую легенду (или поднимает открытую)."""
+        dialog = self._legend_dialog
+        if dialog is None:
+            dialog = AltseasonLegendDialog(self)
+            self._legend_dialog = dialog
+        dialog.show()
+        dialog.setWindowState(
+            (dialog.windowState() & ~Qt.WindowState.WindowMinimized)
+            | Qt.WindowState.WindowActive
+        )
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _close_legend(self) -> None:
+        dialog = self._legend_dialog
+        if dialog is not None and dialog.isVisible():
+            dialog.close()
+
     # ==================== KPI-КАРТОЧКИ ====================
 
-    def _make_kpi_card(self, title: str) -> tuple[QFrame, QVBoxLayout, QLabel]:
+    def _make_kpi_card(
+        self, title: str, tooltip_key: str
+    ) -> tuple[QFrame, QVBoxLayout, QLabel]:
         card = QFrame()
         card.setObjectName("Card")
         card.setMinimumHeight(86)
+        tooltip = KPI_TOOLTIPS.get(tooltip_key, "")
+        card.setToolTip(tooltip)
+        self._kpi_cards[tooltip_key] = card
         lay = QVBoxLayout(card)
         lay.setContentsMargins(12, 7, 12, 7)
         lay.setSpacing(2)
         title_lbl = QLabel(title)
         title_lbl.setObjectName("OiToolbarLabel")
+        title_lbl.setToolTip(tooltip)
         value_lbl = QLabel(DASH)
+        # Стиль — только через APP_STYLESHEET по objectName: локальный
+        # setStyleSheet("color: ...") унаследовался бы дочерним QTipLabel
+        # (Qt6 создаёт его с parent = виджет под курсором) и перекрыл бы
+        # светлый цвет текста в QToolTip.
+        value_lbl.setObjectName("AltKpiValue")
         value_lbl.setTextFormat(Qt.TextFormat.RichText)
         value_lbl.setWordWrap(True)
-        value_lbl.setStyleSheet(f"color: {PALETTE['text']}; font-size: 12px;")
+        value_lbl.setToolTip(tooltip)
         lay.addWidget(title_lbl)
         lay.addWidget(value_lbl)
         lay.addStretch(1)
@@ -303,20 +354,27 @@ class AltseasonPage(QWidget):
         row.setSpacing(8)
 
         score_card, score_lay, self._kpi_score = self._make_kpi_card(
-            "ALTSEASON SCORE"
+            "ALTSEASON SCORE", "score"
         )
         self._kpi_regime = QLabel("—")
         self._kpi_regime.setTextFormat(Qt.TextFormat.RichText)
+        self._kpi_regime.setToolTip(KPI_TOOLTIPS["score"])
         score_lay.insertWidget(1, self._kpi_regime)
         row.addWidget(score_card, 1)
 
-        card, _, self._kpi_breadth = self._make_kpi_card("ШИРОТА РЫНКА")
+        card, _, self._kpi_breadth = self._make_kpi_card(
+            "ШИРОТА РЫНКА", "breadth"
+        )
         row.addWidget(card, 1)
-        card, _, self._kpi_volume = self._make_kpi_card("РОТАЦИЯ ОБЪЁМА")
+        card, _, self._kpi_volume = self._make_kpi_card(
+            "РОТАЦИЯ ОБЪЁМА", "volume"
+        )
         row.addWidget(card, 1)
-        card, _, self._kpi_macro = self._make_kpi_card("МАКРО И ЛИКВИДНОСТЬ")
+        card, _, self._kpi_macro = self._make_kpi_card(
+            "МАКРО И ЛИКВИДНОСТЬ", "macro"
+        )
         row.addWidget(card, 1)
-        card, _, self._kpi_deriv = self._make_kpi_card("ДЕРИВАТИВЫ")
+        card, _, self._kpi_deriv = self._make_kpi_card("ДЕРИВАТИВЫ", "deriv")
         row.addWidget(card, 1)
         return container
 
@@ -351,9 +409,7 @@ class AltseasonPage(QWidget):
         header_row = QHBoxLayout()
         header_row.setSpacing(6)
         title = QLabel("Ротация монет")
-        title.setStyleSheet(
-            f"font-size: 13px; font-weight: 700; color: {PALETTE['text']};"
-        )
+        title.setObjectName("AltCardTitle")
         header_row.addWidget(title)
 
         self._search_edit = QLineEdit()
@@ -416,8 +472,20 @@ class AltseasonPage(QWidget):
         self._table.setColumnWidth(COL_SYMBOL, 104)
         for column, min_width in _COLUMN_MIN_WIDTHS.items():
             self._table.setColumnWidth(column, min_width)
+        self._apply_header_tooltips()
         lay.addWidget(self._table, 1)
         return card
+
+    def _apply_header_tooltips(self) -> None:
+        """Подсказки к заголовкам таблицы (вызывается и после обновлений)."""
+        table = self._table
+        for column in range(table.columnCount()):
+            item = table.horizontalHeaderItem(column)
+            if item is None:
+                continue
+            tooltip = TABLE_HEADER_TOOLTIPS.get(item.text(), "")
+            if item.toolTip() != tooltip:
+                item.setToolTip(tooltip)
 
     def _on_header_clicked(self, _column: int) -> None:
         # Пользователь явно выбрал сортировку — сохраняем её между обновлениями.
@@ -617,6 +685,7 @@ class AltseasonPage(QWidget):
         self._rows_by_symbol = {row.symbol: row for row in rows}
         table = self._table
         header = table.horizontalHeader()
+        self._apply_header_tooltips()
         if self._user_sorted:
             sort_column = header.sortIndicatorSection()
             sort_order = header.sortIndicatorOrder()
@@ -790,6 +859,8 @@ class AltseasonPage(QWidget):
 
     def stop_timers(self) -> None:
         self._save_timer.stop()
+        # Закрываем немодальную легенду, чтобы не оставалось «сиротских» окон.
+        self._close_legend()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
